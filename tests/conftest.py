@@ -81,27 +81,8 @@ class FakeEmbedder:
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         return vectors / np.where(norms == 0, 1.0, norms)
 
-
-class FakeReranker:
-    """Deterministic reranker: scores a passage by how many query words it contains.
-
-    Unlike the bag-of-words FakeEmbedder it counts exact (case-insensitive) word overlap,
-    which is enough to test that reranking reorders candidates.
-    """
-
-    model_name = "fake-reranker"
-    loaded = True
-
-    def __init__(self, error: Exception | None = None) -> None:
-        self.error = error
-        self.calls: list[tuple[str, list[str]]] = []
-
-    def score(self, query: str, passages: list[str]) -> list[float]:
-        self.calls.append((query, passages))
-        if self.error is not None:
-            raise self.error
-        query_words = set(re.findall(r"[\w.]+", query.lower()))
-        return [float(len(query_words & set(re.findall(r"[\w.]+", p.lower())))) for p in passages]
+    def encode_query(self, text: str) -> np.ndarray:
+        return self.encode([text])[0]
 
 
 def make_pdf(pages: list[str], first_page_label: int | None = None) -> bytes:
@@ -129,14 +110,17 @@ def app_factory(tmp_path, monkeypatch):
     monkeypatch.setenv("EVALUATION_DIR", str(tmp_path / "evaluation"))
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_API_KEY)
+    # Always the temp SQLite database, even if the developer's shell points at Neon.
+    for name in ("DATABASE_URL", "POSTGRES_URL", "VERCEL"):
+        monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
 
     from backend.main import create_app
 
-    def factory(llm_client=None, reranker=None):
+    def factory(llm_client=None, embedder=None):
         return create_app(
-            embedder=FakeEmbedder(), tokenizer=WhitespaceTokenizer(), llm_client=llm_client,
-            reranker=reranker or FakeReranker(),
+            embedder=embedder or FakeEmbedder(), tokenizer=WhitespaceTokenizer(), llm_client=llm_client,
+            public_dir=None,
         )
 
     yield factory

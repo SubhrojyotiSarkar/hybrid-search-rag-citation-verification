@@ -213,6 +213,9 @@ class Attempt:
 class RecoveryConfig:
     max_attempts: int = 1  # recovery attempts after the first generation
     recovery_top_k: int = 12
+    # Serverless time limit: a recovery attempt starts only if one more attempt (estimated
+    # from the time taken so far) still fits in this many seconds. None = no limit.
+    time_budget_seconds: float | None = None
     policy: str = "remove"  # or "flag"
 
 
@@ -234,6 +237,7 @@ class AnswerGenerator:
         # Every attempt of the most recent answer() call, including superseded ones. The
         # evaluation runner uses it to compare claims before and after verification.
         self.last_attempts: list[Attempt] = []
+        self.started = time.perf_counter()
 
     # ---- steps ---------------------------------------------------------------------------
 
@@ -268,6 +272,7 @@ class AnswerGenerator:
         """Raises LLMError only if the first generation fails (there is no answer at all);
         verification and recovery failures are reported in the response instead."""
         started = time.perf_counter()
+        self.started = started  # read by the recovery loop's time budget
         timings = _Timings()
         usage = LLMUsage()
         self.last_attempts = []

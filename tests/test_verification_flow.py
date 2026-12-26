@@ -240,3 +240,44 @@ def test_verification_can_be_disabled(app_factory, monkeypatch):
     assert body["overall_status"] == "unverified"
     assert body["verification"]["enabled"] is False
     assert llm.stage_calls("verification") == []
+
+
+def test_on_vercel_recovery_is_skipped_when_it_would_not_fit_the_time_limit(app_factory, monkeypatch):
+    # Vercel ends a request after 300 s; a slow first pass must not start another attempt.
+    import backend.verification.recovery as recovery
+
+    # 55 s used of 100: verification still fits (< 60%), another full attempt (~55 s) does not.
+    monkeypatch.setattr(recovery, "_elapsed", lambda generator: 55.0)
+    llm = FakeLLM(output=answer_with(SUPPORTED, OVERSTATED), verification=scripted_verifier({"always": "insufficient_evidence"}))
+    body = ask(llm, app_factory, monkeypatch, VERCEL="1", ANSWER_TIME_BUDGET_SECONDS="100")
+
+    assert len(llm.stage_calls("verification")) == 1
+    assert len(llm.stage_calls("generation")) == 1
+    assert body["verification"]["attempts"] == 1
+    assert "not enough time" in body["verification"]["error"]
+    # The unsupported claim is still removed: skipping recovery never weakens verification.
+    assert [c["text"] for c in body["claims"]] == [SUPPORTED]
+    assert body["overall_status"] == "verified_within_provided_evidence"
+
+
+def test_on_vercel_a_slow_generation_is_returned_unverified_not_cut_off(app_factory, monkeypatch):
+    import backend.verification.recovery as recovery
+
+    monkeypatch.setattr(recovery, "_elapsed", lambda generator: 70.0)  # 70 s of 100 used by generation
+    llm = FakeLLM(output=answer_with(SUPPORTED), verification=scripted_verifier({}))
+    body = ask(llm, app_factory, monkeypatch, VERCEL="1", ANSWER_TIME_BUDGET_SECONDS="100")
+
+    assert llm.stage_calls("verification") == []
+    assert body["overall_status"] == "verification_failed"  # never shown as verified
+    assert body["claims"][0]["verification_status"] == "verification_failed"
+    assert "not enough time" in body["verification"]["error"]
+
+
+def test_without_vercel_there_is_no_time_budget(app_factory, monkeypatch):
+    import backend.verification.recovery as recovery
+
+    monkeypatch.setattr(recovery, "_elapsed", lambda generator: 10_000.0)
+    llm = FakeLLM(output=answer_with(SUPPORTED), verification=scripted_verifier({}))
+    body = ask(llm, app_factory, monkeypatch, ANSWER_TIME_BUDGET_SECONDS="100")
+
+    assert body["overall_status"] == "verified_within_provided_evidence"

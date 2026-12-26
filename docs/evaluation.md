@@ -34,12 +34,11 @@ Per answerable question, the rank of the first retrieved chunk that contains eac
 - **hit@k**: share of questions with a relevant chunk in the top k.
 - **recall@k**: share of a question's evidence quotes found in the top k (averaged).
 - **MRR**: mean of 1 / rank of the first relevant chunk (0 if not in the retrieved depth).
-- **Latency**: mean and max per configuration, after a warm-up query (model loading is
-  excluded).
+- **Latency**: mean and max per configuration, after a warm-up query (index loading is
+  excluded). Dense latency includes the Gemini embedding call for the query.
 
-Configurations: dense, BM25, hybrid (RRF; pool size and `k` can be swept), hybrid +
-reranking (candidate pool can be swept). Each run records the configuration, dataset
-fingerprint and git commit.
+Configurations: dense, BM25, hybrid (RRF; pool size and `k` can be swept). Each run
+records the configuration, dataset fingerprint and git commit.
 
 ## Answer and citation metrics
 
@@ -66,26 +65,36 @@ support the claim*, not whether it is true in the world.
   answerable ones, the share of answers that needed correction, the status distribution,
   and latency, LLM calls and tokens per question by stage.
 
-Reviews are stored in `evaluation/reviews/<run_id>.json`, separately from the run, so
-re-running never overwrites them.
+Runs and reviews are stored in the database (`evaluation_runs`, `evaluation_reviews`);
+reviews are kept separately from the run, so saving a run again never overwrites them.
 
 ## Running
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.evaluation.run_retrieval_eval --rerank-candidates 20,30
+.\.venv\Scripts\python.exe -m backend.evaluation.run_retrieval_eval --pool 20,30 --rrf-k 60,20
 .\.venv\Scripts\python.exe -m backend.evaluation.run_answer_eval --limit 3
 ```
 
-Or start either from the Evaluation tab and follow its progress there. Answer runs are
-paced to `EVAL_REQUESTS_PER_MINUTE` (5) and retry rate limits and provider overloads
+Runs execute on your PC (they last longer than a serverless request may) against the
+database in `DATABASE_URL` (local SQLite if unset; the Neon connection string to evaluate
+the hosted collection). Each run is stored in that database, where the Evaluation tab
+shows it, and as JSON in `evaluation/results/`. Answer runs are paced to `EVAL_REQUESTS_PER_MINUTE` (5) and retry rate limits and provider overloads
 twice; remaining failures are recorded with the provider's message. With verification on,
 a question uses 2-4 LLM calls, so 25 questions take roughly 15-20 minutes. Answer-run
-files contain document text and are gitignored; retrieval runs and reviews are tracked.
+files contain document text and are gitignored; retrieval run files are tracked.
 
-## Current results
+## Results
+
+### Version 2 (Gemini embeddings, no reranker): not yet measured
+
+The retrieval comparison must be re-run on this version. Observed in a manual check only
+(not an evaluation): for `GOOGL linear kernel RMSE MAPE` (without the numbers), dense
+retrieval with Gemini embeddings ranked the Table 7 chunk 1st, BM25 4th, and hybrid 1st.
+
+### Version 1 (MiniLM embeddings, FAISS, cross-encoder reranker): historical
 
 **Dataset: 2 questions, 1 human-reviewed, 1 document (a 19-page journal article). These
-results describe this dataset only and support no general conclusion.**
+results describe version 1 on this dataset only and support no general conclusion.**
 
 Retrieval (`evaluation/results/retrieval_20261024T052226Z.json`; CPU; rank of the first
 relevant chunk, blank = not in the top 20):
@@ -117,8 +126,9 @@ Query: `GOOGL linear kernel RMSE 0.06248 MAPE 0.03752` (Table 7, printed page 19
 3. **RRF limitation**: for the exact-number query, dense retrieval ranks the row 25th
    (MiniLM cannot match literal numbers), so RRF credits only BM25's #1, and Table 11's
    GOOGL row (ranked highly by both) wins. RRF behaves as designed. *Not* fixed by
-   tuning `k` or the pool size to this query; reranking moves it to 1st (measured), at
-   ~1 s per question.
+   tuning `k` or the pool size to this query; in version 1 reranking moved it to 1st
+   (measured), at ~1 s per question. Version 2 has no reranker but a different dense
+   retriever; whether the exact-number query still fails is the first thing to re-measure.
 
 ## Limitations
 
@@ -132,13 +142,14 @@ Query: `GOOGL linear kernel RMSE 0.06248 MAPE 0.03752` (Table 7, printed page 19
 - **Provider instability** (rate limits, overloads) affects answer runs; failures are
   recorded and excluded from answer metrics, which biases results if failures correlate
   with question difficulty.
-- **Latency** is measured on one Windows laptop CPU and includes provider latency for the
-  LLM stages.
+- **Latency** includes provider latency (embedding and LLM calls), which varied from
+  seconds to minutes during testing; version 1 numbers were measured on a laptop CPU.
 
 ## Next steps
 
-1. Grow the dataset to 25+ reviewed questions, including 3-5 unanswerable ones, then
+1. Re-run the retrieval comparison on version 2.
+2. Grow the dataset to 25+ reviewed questions, including 3-5 unanswerable ones, then
    re-run the retrieval comparison and decide on the default `RETRIEVAL_MODE`.
-2. Run the answer evaluation and review a sample of claims to report citation precision
+3. Run the answer evaluation and review a sample of claims to report citation precision
    before and after verification, and the verifier's false-positive rate.
-3. Evaluate score-aware fusion against RRF, and an NLI model as a second verifier.
+4. Evaluate score-aware fusion against RRF, and an NLI model as a second verifier.

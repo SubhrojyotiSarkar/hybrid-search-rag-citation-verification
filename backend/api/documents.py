@@ -5,7 +5,6 @@ a readable message and branch on a stable code. Stack traces are never returned.
 """
 
 from fastapi import APIRouter, Depends, Response, UploadFile, status
-from fastapi.responses import FileResponse
 
 from backend.api.dependencies import (
     api_error,
@@ -19,7 +18,6 @@ from backend.api.dependencies import (
 # Reading needs any logged-in user; changing documents needs an admin.
 READ = [Depends(get_principal)]
 ADMIN = [Depends(require_admin)]
-from backend.config import get_settings
 from backend.ingestion.pipeline import IngestionError, IngestionPipeline
 from backend.schemas import Chunk, DocumentRecord
 from backend.storage.repositories import DocumentRepository
@@ -70,8 +68,8 @@ def list_document_chunks(
 
 @router.post("/{document_id}/reprocess", response_model=DocumentRecord, dependencies=ADMIN)
 def reprocess_document(document_id: str, pipeline: IngestionPipeline = Depends(get_pipeline)) -> DocumentRecord:
-    """Re-extract and re-chunk a stored PDF in place (same document_id), e.g. after the
-    chunking logic changed. If it fails, the existing chunks stay searchable."""
+    """Re-extract, re-chunk and re-embed a stored PDF in place (same document_id), e.g.
+    after the chunking logic changed. If it fails, the existing chunks stay searchable."""
     try:
         return pipeline.reprocess(document_id)
     except IngestionError as exc:
@@ -79,14 +77,18 @@ def reprocess_document(document_id: str, pipeline: IngestionPipeline = Depends(g
 
 
 @router.get("/{document_id}/file", dependencies=[Depends(get_file_principal)])
-def get_document_file(document_id: str, repository: DocumentRepository = Depends(get_repository)) -> FileResponse:
-    """The original PDF, served inline so browsers can open it at a page (…/file#page=4)."""
+def get_document_file(document_id: str, repository: DocumentRepository = Depends(get_repository)) -> Response:
+    """The original PDF (stored in the database), served inline so browsers can open it at
+    a page (…/file#page=4)."""
     document = repository.get(document_id)
-    path = get_settings().upload_dir / f"{document_id}.pdf"
-    if document is None or not path.is_file():
+    content = repository.get_file(document_id) if document else None
+    if content is None:
         raise _not_found(document_id)
-    return FileResponse(
-        path, media_type="application/pdf", filename=document.filename, content_disposition_type="inline"
+    ascii_name = "".join(c if c.isascii() and c.isprintable() and c not in '"\\' else "_" for c in document.filename)
+    return Response(
+        content, media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{ascii_name}"', "Cache-Control": "private, max-age=300",
+                 "X-Content-Type-Options": "nosniff"},
     )
 
 

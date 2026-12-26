@@ -20,16 +20,15 @@ def _strip_nonblank(value: str) -> str:
 
 
 class HealthResponse(BaseModel):
-    status: str  # "ok", or "degraded" when retrieval is unavailable
+    status: str  # "ok", or "degraded" when embeddings (dense search, uploads) are unavailable
     app_version: str
+    database: str  # "sqlite" or "postgres"
     embedding_model: str
-    retrieval_ready: bool
+    embeddings_configured: bool
     retrieval_mode: str
     auth_enabled: bool = False  # the frontend shows a login form when True
-    indexed_vectors: int
-    bm25_chunks: int
-    reranker_model: str
-    reranker_loaded: bool  # False until the first reranked query (lazy loading)
+    indexed_documents: int
+    indexed_chunks: int
     llm_provider: str
     llm_model: str
     llm_configured: bool
@@ -88,18 +87,17 @@ class DocumentRecord(BaseModel):
     updated_at: str
 
 
-RetrievalMode = Literal["dense", "bm25", "hybrid", "hybrid_rerank"]
+RetrievalMode = Literal["dense", "bm25", "hybrid"]
 
 
 class RetrievedChunk(BaseModel):
     chunk: Chunk
-    # Retriever-specific: cosine similarity (dense), BM25 score (bm25), RRF score (hybrid),
-    # cross-encoder logit (hybrid_rerank; unbounded, higher = more relevant).
+    # Retriever-specific: cosine similarity (dense), BM25 score (bm25), RRF score (hybrid).
     score: float
     rank: int = Field(ge=1)
     retriever: str
     # Hybrid: each component retriever's rank and score for this chunk (a retriever that did
-    # not return it is absent). Reranked results also include the pre-rerank "hybrid" entry.
+    # not return it is absent).
     component_ranks: dict[str, int] = Field(default_factory=dict)
     component_scores: dict[str, float] = Field(default_factory=dict)
 

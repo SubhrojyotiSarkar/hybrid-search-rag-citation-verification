@@ -14,11 +14,24 @@ from backend.auth import (
 )
 from backend.auth_admin import main as auth_admin
 from backend.config import get_settings
+from backend.storage.database import Database
+from backend.storage.repositories import LoginFailureRepository, UserRepository
 from tests.test_verification_flow import ML_PDF
 
 SECRET = "x" * 48
 ADMIN_PW = "admin-password-123"
 VIEWER_PW = "viewer-password-456"
+
+
+def database():
+    db = Database(get_settings().database_location)
+    db.initialize()
+    return db
+
+
+def users() -> UserStore:
+    """The accounts in the (temporary) database the app uses."""
+    return UserStore(UserRepository(database()))
 
 
 # ---- building blocks ------------------------------------------------------------------------
@@ -67,7 +80,9 @@ def test_login_throttle_locks_after_repeated_failures():
 
 
 def test_user_store_validates_and_removes(tmp_path):
-    store = UserStore(tmp_path / "users.json")
+    db = Database(f"sqlite:///{(tmp_path / 'app.db').as_posix()}")
+    db.initialize()
+    store = UserStore(UserRepository(db))
     store.add_user("alice", "long-enough-pw", "admin")
 
     assert store.authenticate("alice", "long-enough-pw") == Principal("alice", "admin")
@@ -90,7 +105,7 @@ def enable_auth(monkeypatch, secret=SECRET, with_users=True):
         monkeypatch.setenv("AUTH_SECRET_KEY", secret)
     get_settings.cache_clear()
     if with_users:
-        store = UserStore(get_settings().auth_users_path)
+        store = users()
         store.add_user("admin", ADMIN_PW, "admin")
         store.add_user("viewer", VIEWER_PW, "viewer")
 
@@ -110,19 +125,44 @@ def headers(client, username, password):
     return {"Authorization": f"Bearer {login(client, username, password).json()['access_token']}"}
 
 
-def test_startup_refuses_without_secret_key(app_factory, monkeypatch):
+def assert_fails_closed(client):
+    for path in ("/health", "/api/documents", "/api/auth/me"):
+        response = client.get(path)
+        assert response.status_code == 500
+        assert response.json()["detail"]["code"] == "auth_misconfigured"
+
+
+def test_requests_are_refused_without_secret_key(app_factory, monkeypatch, caplog):
     enable_auth(monkeypatch, secret=None, with_users=False)
-    with pytest.raises(AuthConfigurationError, match="AUTH_SECRET_KEY"):
-        with TestClient(app_factory()):
-            pass
+    with TestClient(app_factory()) as client:
+        assert_fails_closed(client)
+    assert "AUTH_SECRET_KEY" in caplog.text
 
 
-def test_startup_refuses_without_an_admin(app_factory, monkeypatch):
+def test_requests_are_refused_without_an_admin(app_factory, monkeypatch, caplog):
     enable_auth(monkeypatch, with_users=False)
-    UserStore(get_settings().auth_users_path).add_user("viewer", VIEWER_PW, "viewer")
+    users().add_user("viewer", VIEWER_PW, "viewer")
+    with TestClient(app_factory()) as client:
+        assert_fails_closed(client)
+    assert "no admin" in caplog.text
+
+
+def test_build_auth_raises_for_a_missing_admin(app_factory, monkeypatch):
+    from backend.auth import build_auth
+
+    enable_auth(monkeypatch, with_users=False)
     with pytest.raises(AuthConfigurationError, match="no admin"):
-        with TestClient(app_factory()):
-            pass
+        build_auth(get_settings(), database())
+
+
+def test_failed_logins_are_shared_between_instances(app_factory, monkeypatch):
+    """Serverless instances share no memory: the lockout lives in the database."""
+    enable_auth(monkeypatch)
+    with TestClient(app_factory()) as first, TestClient(app_factory()) as second:
+        for _ in range(5):
+            assert login(first, "admin", "wrong-password").status_code == 401
+        assert login(second, "admin", ADMIN_PW).status_code == 429
+    assert LoginFailureRepository(database()).since("admin", 0)
 
 
 def test_login_success_and_failure(auth_client):
@@ -184,11 +224,10 @@ def test_viewer_can_read_but_not_change(auth_client):
         auth_client.post("/api/documents/upload", headers=viewer, files={"file": ("x.pdf", ML_PDF, "application/pdf")}),
         auth_client.delete(f"/api/documents/{doc_id}", headers=viewer),
         auth_client.post(f"/api/documents/{doc_id}/reprocess", headers=viewer),
-        auth_client.post("/api/evaluation/run", headers=viewer, json={"kind": "retrieval"}),
         auth_client.put("/api/evaluation/runs/answers_20261027T000000Z/reviews", headers=viewer,
                         json={"key": "q1/a1/claim_001", "human_verdict": "supported"}),
     ]
-    assert [r.status_code for r in forbidden] == [403] * 5
+    assert [r.status_code for r in forbidden] == [403] * 4
     assert all(r.json()["detail"]["code"] == "admin_required" for r in forbidden)
     assert auth_client.get(f"/api/documents/{doc_id}", headers=viewer).status_code == 200  # still there
 
@@ -214,14 +253,14 @@ def test_removed_user_is_logged_out(auth_client):
     viewer = headers(auth_client, "viewer", VIEWER_PW)
     assert auth_client.get("/api/documents", headers=viewer).status_code == 200
 
-    UserStore(get_settings().auth_users_path).remove_user("viewer")
+    users().remove_user("viewer")
 
     assert auth_client.get("/api/documents", headers=viewer).status_code == 401
 
 
 def test_role_change_invalidates_old_tokens(auth_client):
     viewer = headers(auth_client, "viewer", VIEWER_PW)
-    UserStore(get_settings().auth_users_path).add_user("viewer", VIEWER_PW, "admin")
+    users().add_user("viewer", VIEWER_PW, "admin")
 
     assert auth_client.get("/api/documents", headers=viewer).status_code == 401  # old role in token
 
@@ -241,13 +280,13 @@ def test_cli_manages_users(app_factory, capsys):
     assert auth_admin(["add-user", "Alice", "--role", "admin"], prompt=lambda _: next(answers)) == 0
     assert auth_admin(["list-users"]) == 0
     assert "alice" in capsys.readouterr().out
-    assert UserStore(get_settings().auth_users_path).authenticate("alice", "a-good-password")
+    assert users().authenticate("alice", "a-good-password")
 
     mismatched = iter(["a-good-password", "another-password"])
     assert auth_admin(["add-user", "bob", "--role", "viewer"], prompt=lambda _: next(mismatched)) == 1
     short = iter(["short", "short"])
     assert auth_admin(["add-user", "bob", "--role", "viewer"], prompt=lambda _: next(short)) == 1
-    assert "bob" not in UserStore(get_settings().auth_users_path).list_users()
+    assert "bob" not in users().list_users()
 
     assert auth_admin(["remove-user", "alice"]) == 0
     assert auth_admin(["remove-user", "alice"]) == 1

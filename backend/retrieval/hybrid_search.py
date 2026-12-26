@@ -9,18 +9,20 @@ A chunk missing from a retriever's list contributes nothing for that retriever. 
 the original RRF paper) damps the advantage of the very top ranks.
 """
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from backend.config import Settings
-from backend.retrieval.bm25_search import BM25Index, BM25Retriever
+from backend.retrieval.bm25_search import BM25Retriever
 from backend.retrieval.dense_retriever import DenseRetriever
 from backend.retrieval.embeddings import Embedder
-from backend.retrieval.reranker import Reranker, RerankingRetriever
-from backend.retrieval.vector_store import FaissVectorStore
+from backend.retrieval.index_cache import IndexCache
 from backend.schemas import RetrievedChunk
 from backend.storage.repositories import DocumentRepository
+
+logger = logging.getLogger(__name__)
 
 
 class Retriever(Protocol):
@@ -67,7 +69,15 @@ class HybridRetriever:
         by_key: dict[str, RetrievedChunk] = {}
         component_scores: dict[str, dict[str, float]] = {}
         for retriever in self.retrievers:
-            results = retriever.search(query, self.candidates_per_retriever, document_ids)
+            try:
+                results = retriever.search(query, self.candidates_per_retriever, document_ids)
+            except Exception:
+                # E.g. the embedding API is rate-limited: continue with the other retriever.
+                # The results then carry only that retriever's component ranks (visible).
+                if len(self.retrievers) == 1:
+                    raise
+                logger.warning("Retriever %s failed; fusing the others only", retriever.name, exc_info=True)
+                continue
             rankings[retriever.name] = [r.chunk.chunk_id for r in results]
             for result in results:
                 by_key.setdefault(result.chunk.chunk_id, result)
@@ -85,27 +95,29 @@ class HybridRetriever:
 
 @dataclass
 class RetrievalServices:
-    """Long-lived retrieval state created at startup."""
+    """Retrieval state kept for the life of a (serverless) instance."""
 
-    embedder: Embedder
-    vector_store: FaissVectorStore
-    bm25_index: BM25Index
-    reranker: Reranker
+    embedder: Embedder | None  # None without a Gemini key: dense search is unavailable
+    cache: IndexCache
 
 
-def build_retriever(
-    mode: str, services: RetrievalServices, repository: DocumentRepository, settings: Settings
-) -> Retriever:
-    """Construct the retriever for a mode: "dense", "bm25", "hybrid" or "hybrid_rerank"."""
-    dense = DenseRetriever(services.embedder, services.vector_store, repository)
-    bm25 = BM25Retriever(services.bm25_index, repository)
-    if mode == "dense":
-        return dense
+class RetrievalUnavailableError(Exception):
+    pass
+
+
+def build_retriever(mode: str, services: RetrievalServices, repository: DocumentRepository, settings: Settings) -> Retriever:
+    """Construct the retriever for a mode ("dense", "bm25" or "hybrid") over a fresh snapshot."""
+    snapshot = services.cache.snapshot(repository)
+    bm25 = BM25Retriever(snapshot.bm25, repository)
     if mode == "bm25":
         return bm25
-    hybrid = HybridRetriever([dense, bm25], settings.hybrid_candidates_per_retriever, settings.rrf_k)
+    if services.embedder is None:
+        if mode == "dense":
+            raise RetrievalUnavailableError("Dense retrieval needs GEMINI_API_KEY (embeddings).")
+        return HybridRetriever([bm25], settings.hybrid_candidates_per_retriever, settings.rrf_k)
+    dense = DenseRetriever(services.embedder, snapshot.vectors, repository)
+    if mode == "dense":
+        return dense
     if mode == "hybrid":
-        return hybrid
-    if mode == "hybrid_rerank":
-        return RerankingRetriever(hybrid, services.reranker, settings.rerank_candidates)
+        return HybridRetriever([dense, bm25], settings.hybrid_candidates_per_retriever, settings.rrf_k)
     raise ValueError(f"Unknown retrieval mode '{mode}'")

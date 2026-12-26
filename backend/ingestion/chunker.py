@@ -11,14 +11,13 @@ which table, dataset or column they belong to. Such chunks get the caption and h
 """
 
 import re
-import threading
 from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Protocol
 
 from backend.schemas import Chunk, PageText
 
-# Upper bound on the context prefix, in embedding-model tokens. Chunks on pages with
+# Upper bound on the context prefix, in tokens. Chunks on pages with
 # tables are shortened by the context length so prefix + chunk still fit the model.
 MAX_CONTEXT_TOKENS = 48
 MAX_HEADER_LINES = 16
@@ -35,33 +34,19 @@ class Tokenizer(Protocol):
         ...
 
 
-class HuggingFaceTokenizer:
-    """The embedding model's tokenizer, so chunk sizes are measured in the units it reads.
+_TOKEN_PATTERN = re.compile(r"\w+|[^\w\s]")
 
-    Loaded lazily on first use: constructing it does not download anything.
+
+class RegexTokenizer:
+    """Words and individual punctuation marks, with character offsets.
+
+    Gemini's embedding tokenizer is not available offline, so chunk sizes are measured in
+    these units instead. A regex token is about one sub-word token or slightly more, and
+    gemini-embedding-001 accepts 2,048 input tokens, far above the chunk size used here.
     """
 
-    def __init__(self, model_name: str) -> None:
-        self.model_name = model_name
-        self._tokenizer = None
-        self._lock = threading.Lock()
-
-    def _load(self):
-        if self._tokenizer is None:
-            with self._lock:
-                if self._tokenizer is None:
-                    from transformers import AutoTokenizer
-
-                    self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        return self._tokenizer
-
     def token_offsets(self, text: str) -> list[tuple[int, int]]:
-        # verbose=False silences the "sequence longer than max length" warning: we only
-        # need offsets here, and every chunk is kept below the model's limit.
-        encoding = self._load()(
-            text, add_special_tokens=False, return_offsets_mapping=True, verbose=False
-        )
-        return [(start, end) for start, end in encoding["offset_mapping"] if end > start]
+        return [match.span() for match in _TOKEN_PATTERN.finditer(text)]
 
 
 @dataclass(frozen=True)

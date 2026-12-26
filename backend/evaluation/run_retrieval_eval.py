@@ -1,14 +1,16 @@
 """Compare retrieval configurations on the evaluation dataset.
 
-Run from the project root (uses the indexes in DATA_DIR; makes no LLM calls):
+Run from the project root (uses the documents in the database named by DATABASE_URL, the
+local SQLite file by default; dense retrieval calls the Gemini embedding API once per
+question, no LLM calls):
     .\\.venv\\Scripts\\python.exe -m backend.evaluation.run_retrieval_eval
     .\\.venv\\Scripts\\python.exe -m backend.evaluation.run_retrieval_eval --pool 20,30,50 --rrf-k 60,20
 
-Dense and BM25 are evaluated once; hybrid once per (pool size, RRF k) combination;
-hybrid_rerank once per --rerank-candidates value. Mean and max retrieval latency are
-measured per configuration after one warm-up query (so one-time model loading is not
-counted). Results are printed and saved to evaluation/results/ with the configuration,
-dataset fingerprint and git commit, so a run can be reproduced and compared later.
+Dense and BM25 are evaluated once; hybrid once per (pool size, RRF k) combination. Mean
+and max retrieval latency are measured per configuration after one warm-up query (so
+one-time index loading is not counted). Results are printed and saved, with the
+configuration, dataset fingerprint and git commit, to the database (shown in the web
+UI's Evaluation tab) and to evaluation/results/ as JSON.
 """
 
 import argparse
@@ -84,7 +86,7 @@ def summarize(name: str, results: list[QuestionResult], ks: list[int], depth: in
     return row
 
 
-def build_configs(modes: list[str], pools: list[int], rrf_ks: list[int], rerank_sizes: list[int]) -> list[tuple[str, str, dict]]:
+def build_configs(modes: list[str], pools: list[int], rrf_ks: list[int]) -> list[tuple[str, str, dict]]:
     configs: list[tuple[str, str, dict]] = []
     for mode in modes:
         if mode == "hybrid":
@@ -92,9 +94,6 @@ def build_configs(modes: list[str], pools: list[int], rrf_ks: list[int], rerank_
                 for k in rrf_ks:
                     configs.append((f"hybrid(pool={pool},k={k})", mode,
                                     {"hybrid_candidates_per_retriever": pool, "rrf_k": k}))
-        elif mode == "hybrid_rerank":
-            for size in rerank_sizes:
-                configs.append((f"hybrid_rerank(candidates={size})", mode, {"rerank_candidates": size}))
         else:
             configs.append((mode, mode, {}))
     return configs
@@ -115,15 +114,15 @@ def execute_retrieval_eval(
     for done, (name, mode, overrides) in enumerate(configs, start=1):
         retriever = build_retriever(mode, services, repository, settings.model_copy(update=overrides))
         if usable:
-            retriever.search(usable[0][0].question, depth)  # warm-up (loads lazy models)
+            retriever.search(usable[0][0].question, depth)  # warm-up (builds the in-memory indexes)
         results, latencies = [], []
         for q, doc_id in usable:
             started = time.perf_counter()
             retrieved = retriever.search(q.question, depth)
             latencies.append((time.perf_counter() - started) * 1000)
-            # A reranker failure falls back to first-stage order under the first-stage name.
-            if retrieved and retrieved[0].retriever != retriever.name:
-                fallbacks.append(f"{name}/{q.id}: served by '{retrieved[0].retriever}' (fallback)")
+            # Hybrid continues with BM25 alone if the embedding API fails: record it.
+            if retrieved and name.startswith("hybrid") and not any("dense" in r.component_ranks for r in retrieved):
+                fallbacks.append(f"{name}/{q.id}: no dense results (embedding API failed?)")
             results.append(score_question(q, doc_id, retrieved))
         rows.append(summarize(name, results, ks, depth, latencies))
         per_question[name] = {r.question_id: r.first_relevant_rank for r in results}
@@ -141,7 +140,7 @@ def execute_retrieval_eval(
             "chunk_size_tokens": settings.chunk_size_tokens,
             "chunk_overlap_tokens": settings.chunk_overlap_tokens,
             "bm25_k1": settings.bm25_k1, "bm25_b": settings.bm25_b, "depth": depth, "ks": ks,
-            "reranker_model": settings.reranker_model_name,
+            "embedding_dimensions": settings.embedding_dimensions,
         },
         "fallbacks": fallbacks,
         "configs": [{"name": name, "mode": mode, "overrides": overrides} for name, mode, overrides in configs],
@@ -150,7 +149,12 @@ def execute_retrieval_eval(
     }
 
 
-def save_run(record: dict, out_dir: Path) -> Path:
+def save_run(record: dict, repository, out_dir: Path | None = DEFAULT_OUTPUT) -> Path | None:
+    """Store the run in the database (repository: EvaluationRepository) and, if out_dir is
+    given, as JSON there too. Returns the JSON path, if written."""
+    repository.save_run(record)
+    if out_dir is None:
+        return None
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{record['run_id']}.json"
     tmp = path.with_suffix(".tmp")
@@ -159,39 +163,45 @@ def save_run(record: dict, out_dir: Path) -> Path:
     return path
 
 
+def open_app():
+    """The app with its services initialized, exactly as the web server configures them."""
+    from backend.main import create_app
+
+    app = create_app(public_dir=None)
+    app.state.ensure_initialized()
+    return app
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
-    parser.add_argument("--modes", default="dense,bm25,hybrid,hybrid_rerank")
+    parser.add_argument("--modes", default="dense,bm25,hybrid")
     parser.add_argument("--pool", default=None, help="hybrid candidates per retriever, e.g. 20,30,50 (default: settings)")
     parser.add_argument("--rrf-k", default=None, help="RRF k values, e.g. 60,20 (default: settings)")
-    parser.add_argument("--rerank-candidates", default=None, help="candidates rescored by the cross-encoder, e.g. 20,30,50 (default: settings)")
     parser.add_argument("--depth", type=int, default=20, help="results retrieved per question (MRR cutoff)")
     parser.add_argument("--ks", default="1,3,5,8,10")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--no-save", action="store_true")
+    parser.add_argument("--no-save", action="store_true", help="print only; store nothing")
     args = parser.parse_args(argv)
 
     import pandas as pd
-    from fastapi.testclient import TestClient
 
-    from backend.main import create_app
-    from backend.storage.repositories import DocumentRepository
+    from backend.storage.repositories import DocumentRepository, EvaluationRepository
 
     settings = get_settings()
     configs = build_configs(
         args.modes.split(","),
         _ints(args.pool) if args.pool else [settings.hybrid_candidates_per_retriever],
         _ints(args.rrf_k) if args.rrf_k else [settings.rrf_k],
-        _ints(args.rerank_candidates) if args.rerank_candidates else [settings.rerank_candidates],
     )
-    app = create_app()
-    with TestClient(app):  # runs startup: loads models, reconciles and builds the indexes
-        if app.state.retrieval is None:
-            print("Retrieval is unavailable; check the backend logs.", file=sys.stderr)
-            return 1
-        record = execute_retrieval_eval(app.state.retrieval, DocumentRepository(app.state.db), settings,
-                                        args.dataset, configs, args.depth, _ints(args.ks))
+    app = open_app()
+    if app.state.retrieval.embedder is None and any(mode != "bm25" for _, mode, _ in configs):
+        print("Dense and hybrid retrieval need GEMINI_API_KEY (embeddings). Use --modes bm25 without one.",
+              file=sys.stderr)
+        return 1
+    print(f"Database: {settings.database_label}")
+    record = execute_retrieval_eval(app.state.retrieval, DocumentRepository(app.state.db), settings,
+                                    args.dataset, configs, args.depth, _ints(args.ks))
 
     data = record["dataset"]
     print(f"\nDataset: {args.dataset.name} ({data['fingerprint']}) | {data['questions']} questions, "
@@ -207,8 +217,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nWARNING: only {data['evaluated']} evaluated question(s). Differences between configurations "
               f"are anecdotal below about {MIN_QUESTIONS_FOR_CONCLUSIONS}; do not change defaults based on this run.")
     if not args.no_save:
-        path = save_run(record, args.out)
-        print(f"\nSaved {path.relative_to(PROJECT_ROOT) if path.is_relative_to(PROJECT_ROOT) else path}")
+        path = save_run(record, EvaluationRepository(app.state.db), args.out)
+        print(f"\nSaved {record['run_id']} to the database and "
+              f"{path.relative_to(PROJECT_ROOT) if path.is_relative_to(PROJECT_ROOT) else path}")
     return 0
 
 

@@ -20,8 +20,6 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from pathlib import Path
 
 ROLES = ("admin", "viewer")
 USERNAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
@@ -81,53 +79,31 @@ def validate_new_credentials(username: str, password: str, role: str) -> None:
 # ---- users ------------------------------------------------------------------------------------
 
 class UserStore:
-    """Users in a JSON file: {"users": {name: {"role", "password_hash", "created_at"}}}.
-    The file holds only password hashes and is kept out of git (it lives under data/)."""
+    """Login accounts in the database (users table): only salted scrypt hashes are stored."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._lock = threading.Lock()
-
-    def _read(self) -> dict:
-        if not self.path.exists():
-            return {}
-        return json.loads(self.path.read_text(encoding="utf-8")).get("users", {})
-
-    def _write(self, users: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"users": users}, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+    def __init__(self, repository) -> None:
+        self.repository = repository  # backend.storage.repositories.UserRepository
 
     def list_users(self) -> dict[str, str]:
-        return {name: info["role"] for name, info in self._read().items()}
+        return self.repository.list_users()
 
     def add_user(self, username: str, password: str, role: str) -> None:
         validate_new_credentials(username, password, role)
-        with self._lock:
-            users = self._read()
-            users[username] = {"role": role, "password_hash": hash_password(password),
-                               "created_at": datetime.now(UTC).isoformat(timespec="seconds")}
-            self._write(users)
+        self.repository.upsert(username, role, hash_password(password))
 
     def remove_user(self, username: str) -> bool:
-        with self._lock:
-            users = self._read()
-            if users.pop(username, None) is None:
-                return False
-            self._write(users)
-            return True
+        return self.repository.remove(username)
 
     def authenticate(self, username: str, password: str) -> Principal | None:
-        user = self._read().get(username)
+        user = self.repository.get(username)
         if user is None:
             # Spend the same time as a real check, so response time doesn't reveal which
             # usernames exist.
             verify_password(password, _DUMMY_HASH)
             return None
-        if not verify_password(password, user["password_hash"]):
+        if not verify_password(password, user.password_hash):
             return None
-        return Principal(username, user["role"])
+        return Principal(username, user.role)
 
 
 _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
@@ -171,38 +147,57 @@ class TokenService:
 
 # ---- brute-force protection -------------------------------------------------------------------
 
-class LoginThrottle:
-    """After `max_failures` failed logins for a username within `window` seconds, refuse
-    further attempts for that username until the window has passed."""
+class MemoryFailureLog:
+    """In-process failure log (tests, single process). Same interface as LoginFailureRepository."""
 
-    def __init__(self, max_failures: int = 5, window_seconds: int = 900, clock=time.monotonic) -> None:
-        self.max_failures = max_failures
-        self.window = window_seconds
-        self.clock = clock
+    def __init__(self) -> None:
         self._failures: dict[str, list[float]] = {}
         self._lock = threading.Lock()
 
+    def record(self, username: str, at: float) -> None:
+        with self._lock:
+            self._failures.setdefault(username, []).append(at)
+
+    def since(self, username: str, cutoff: float) -> list[float]:
+        with self._lock:
+            recent = [t for t in self._failures.get(username, []) if t >= cutoff]
+            self._failures[username] = recent
+            return sorted(recent)
+
+    def clear(self, username: str) -> None:
+        with self._lock:
+            self._failures.pop(username, None)
+
+
+class LoginThrottle:
+    """After `max_failures` failed logins for a username within `window` seconds, refuse
+    further attempts for that username until the window has passed.
+
+    Failures are kept in the database in production, because serverless instances do
+    not share memory: an in-memory counter would reset on every new instance.
+    """
+
+    def __init__(self, max_failures: int = 5, window_seconds: int = 900, clock=time.time, failures=None) -> None:
+        self.max_failures = max_failures
+        self.window = window_seconds
+        self.clock = clock
+        self.failures = failures if failures is not None else MemoryFailureLog()
+
     def _recent(self, key: str) -> list[float]:
-        now = self.clock()
-        recent = [t for t in self._failures.get(key, []) if now - t < self.window]
-        self._failures[key] = recent
-        return recent
+        return self.failures.since(key, self.clock() - self.window)
 
     def retry_after(self, username: str) -> int:
         """Seconds until another attempt is allowed (0 = allowed now)."""
-        with self._lock:
-            recent = self._recent(username.lower())
-            if len(recent) < self.max_failures:
-                return 0
-            return max(1, int(self.window - (self.clock() - recent[0])))
+        recent = self._recent(username.lower())
+        if len(recent) < self.max_failures:
+            return 0
+        return max(1, int(self.window - (self.clock() - recent[-self.max_failures])))
 
     def record_failure(self, username: str) -> None:
-        with self._lock:
-            self._recent(username.lower()).append(self.clock())
+        self.failures.record(username.lower(), self.clock())
 
     def reset(self, username: str) -> None:
-        with self._lock:
-            self._failures.pop(username.lower(), None)
+        self.failures.clear(username.lower())
 
 
 def generate_secret_key() -> str:
@@ -223,9 +218,11 @@ class AuthContext:
     throttle: LoginThrottle | None = None
 
 
-def build_auth(settings) -> AuthContext:
+def build_auth(settings, database) -> AuthContext:
     if not settings.auth_enabled:
         return AuthContext(enabled=False)
+    from backend.storage.repositories import LoginFailureRepository, UserRepository
+
     key = settings.auth_secret_key.get_secret_value() if settings.auth_secret_key else ""
     if len(key) < MIN_SECRET_KEY_LENGTH:
         raise AuthConfigurationError(
@@ -233,10 +230,11 @@ def build_auth(settings) -> AuthContext:
             f"{MIN_SECRET_KEY_LENGTH} characters. Generate one with: "
             "python -m backend.auth_admin generate-secret"
         )
-    users = UserStore(settings.auth_users_path)
+    users = UserStore(UserRepository(database))
     if "admin" not in users.list_users().values():
         raise AuthConfigurationError(
-            f"AUTH_ENABLED=true but {settings.auth_users_path} has no admin account. Create one with: "
+            "AUTH_ENABLED=true but the database has no admin account. Create one with: "
             "python -m backend.auth_admin add-user <name> --role admin"
         )
-    return AuthContext(True, users, TokenService(key, settings.auth_token_ttl_minutes * 60), LoginThrottle())
+    throttle = LoginThrottle(failures=LoginFailureRepository(database))
+    return AuthContext(True, users, TokenService(key, settings.auth_token_ttl_minutes * 60), throttle)

@@ -1,88 +1,145 @@
-"""SQLite connection handling and schema.
+"""Database connection and schema (SQLAlchemy Core).
 
-SQLite is the source of truth for documents and chunks. The FAISS index (Step 1c) stores
-only vectors keyed by chunks.vector_id, so it can always be rebuilt from this database.
+The same SQL runs on SQLite (local development and tests) and PostgreSQL (Neon, in
+production on Vercel). The database is the single source of truth: documents, their PDF
+files, chunks with their embeddings, user accounts, failed-login records, evaluation runs
+and human reviews. Serverless functions have no persistent disk, so nothing that must
+survive a request lives anywhere else; in-memory indexes are caches rebuilt from here.
 """
 
-import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS documents (
-    document_id   TEXT PRIMARY KEY,
-    filename      TEXT NOT NULL,
-    sha256        TEXT NOT NULL UNIQUE,
-    size_bytes    INTEGER NOT NULL,
-    status        TEXT NOT NULL,
-    page_count    INTEGER,
-    empty_pages   TEXT NOT NULL DEFAULT '[]',
-    chunk_count   INTEGER NOT NULL DEFAULT 0,
-    error_code    TEXT,
-    error_message TEXT,
-    metadata      TEXT NOT NULL DEFAULT '{}',
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL
-);
+from sqlalchemy import (
+    Column,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    MetaData,
+    String,
+    Table,
+    Text,
+    create_engine,
+    event,
+)
+from sqlalchemy.engine import Connection, Engine
 
--- AUTOINCREMENT guarantees a vector_id is never reused after a delete, so a stale
--- FAISS vector can never point at a different chunk.
-CREATE TABLE IF NOT EXISTS chunks (
-    vector_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    chunk_id    TEXT NOT NULL UNIQUE,
-    document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
-    chunk_index INTEGER NOT NULL,
-    page_number INTEGER NOT NULL,
-    page_label  TEXT,
-    start_char  INTEGER NOT NULL,
-    end_char    INTEGER NOT NULL,
-    token_count INTEGER NOT NULL,
-    text        TEXT NOT NULL,
-    context     TEXT
-);
+metadata = MetaData()
 
-CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
-"""
+documents = Table(
+    "documents", metadata,
+    Column("document_id", String(64), primary_key=True),
+    Column("filename", Text, nullable=False),
+    Column("sha256", String(64), nullable=False, unique=True),
+    Column("size_bytes", Integer, nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("page_count", Integer),
+    Column("empty_pages", Text, nullable=False, default="[]"),
+    Column("chunk_count", Integer, nullable=False, default=0),
+    Column("error_code", String(64)),
+    Column("error_message", Text),
+    Column("metadata", Text, nullable=False, default="{}"),
+    Column("created_at", String(32), nullable=False),
+    Column("updated_at", String(32), nullable=False),
+)
 
-# Columns added after the first release: (table, column, SQL type). CREATE TABLE IF NOT
-# EXISTS does not alter existing tables, so these are added to older databases on startup.
-ADDED_COLUMNS = [
-    ("chunks", "page_label", "TEXT"),
-    ("chunks", "context", "TEXT"),
-]
+# The original PDF, kept for "open PDF" links and re-processing.
+document_files = Table(
+    "document_files", metadata,
+    Column("document_id", String(64), ForeignKey("documents.document_id", ondelete="CASCADE"), primary_key=True),
+    Column("content", LargeBinary, nullable=False),
+)
+
+# vector_id is an auto-incrementing integer: it orders chunks and keys the in-memory
+# vector and BM25 caches. embedding holds the float32 vector bytes (NULL until embedded).
+chunks = Table(
+    "chunks", metadata,
+    Column("vector_id", Integer, primary_key=True, autoincrement=True),
+    Column("chunk_id", String(128), nullable=False, unique=True),
+    Column("document_id", String(64), ForeignKey("documents.document_id", ondelete="CASCADE"), nullable=False),
+    Column("chunk_index", Integer, nullable=False),
+    Column("page_number", Integer, nullable=False),
+    Column("page_label", String(32)),
+    Column("start_char", Integer, nullable=False),
+    Column("end_char", Integer, nullable=False),
+    Column("token_count", Integer, nullable=False),
+    Column("text", Text, nullable=False),
+    Column("context", Text),
+    Column("embedding", LargeBinary),
+    Index("idx_chunks_document_id", "document_id"),
+)
+
+users = Table(
+    "users", metadata,
+    Column("username", String(64), primary_key=True),
+    Column("role", String(16), nullable=False),
+    Column("password_hash", Text, nullable=False),
+    Column("created_at", String(32), nullable=False),
+)
+
+# Failed logins, shared by every serverless instance (in-memory counters would not be).
+login_failures = Table(
+    "login_failures", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("username", String(64), nullable=False),
+    Column("failed_at", Float, nullable=False),
+    Index("idx_login_failures_username", "username"),
+)
+
+evaluation_runs = Table(
+    "evaluation_runs", metadata,
+    Column("run_id", String(64), primary_key=True),
+    Column("kind", String(16), nullable=False),
+    Column("created_at", String(32), nullable=False),
+    Column("payload", Text, nullable=False),  # the full run record as JSON
+)
+
+evaluation_reviews = Table(
+    "evaluation_reviews", metadata,
+    Column("run_id", String(64), ForeignKey("evaluation_runs.run_id", ondelete="CASCADE"), primary_key=True),
+    Column("claim_key", String(255), primary_key=True),
+    Column("human_verdict", String(32), nullable=False),
+    Column("notes", Text, nullable=False, default=""),
+    Column("reviewed_at", String(32), nullable=False),
+)
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    for table, column, sql_type in ADDED_COLUMNS:
-        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-        if column not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+def normalize_database_url(url: str) -> str:
+    """Use the psycopg 3 driver for Postgres URLs as Neon/Vercel provide them."""
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
 
 
 class Database:
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(self, url: str) -> None:
+        self.url = normalize_database_url(url)
+        self.is_sqlite = self.url.startswith("sqlite")
+        if self.is_sqlite:
+            path = self.url.split("///", 1)[-1]
+            if path and path != ":memory:":
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+            self.engine: Engine = create_engine(self.url, connect_args={"check_same_thread": False})
+            # SQLite enforces foreign keys (ON DELETE CASCADE) only when asked, per connection.
+            event.listen(self.engine, "connect", lambda conn, _: conn.execute("PRAGMA foreign_keys = ON"))
+        else:
+            # pre_ping: serverless instances can sit idle long enough for Neon to close
+            # connections; check before use instead of failing the request.
+            # prepare_threshold=None: Neon's default (pooled) URL goes through PgBouncer in
+            # transaction mode, where server-side prepared statements are not reliable.
+            self.engine = create_engine(self.url, pool_pre_ping=True, pool_size=3, max_overflow=2,
+                                        connect_args={"prepare_threshold": None})
 
     def initialize(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as conn:
-            # WAL lets the frontend's reads proceed while an ingestion is writing.
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
-            _migrate(conn)
+        """Create missing tables (idempotent)."""
+        metadata.create_all(self.engine)
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        """Open a connection for one unit of work: commit on success, roll back on error."""
-        conn = sqlite3.connect(self.path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")  # needed for ON DELETE CASCADE
-        try:
+    def connect(self) -> Iterator[Connection]:
+        """One unit of work: commit on success, roll back on error."""
+        with self.engine.begin() as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()

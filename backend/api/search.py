@@ -9,9 +9,11 @@ from collections.abc import Callable
 
 from fastapi import APIRouter, Depends
 
-from backend.api.dependencies import get_repository, get_retriever_factory, validate_document_ids
+from backend.api.chat import LLM_ERROR_STATUS
+from backend.api.dependencies import api_error, get_repository, get_retriever_factory, validate_document_ids
 from backend.config import get_settings
-from backend.retrieval.hybrid_search import Retriever
+from backend.generation.llm_client import LLMError
+from backend.retrieval.hybrid_search import Retriever, RetrievalUnavailableError
 from backend.schemas import SearchRequest, SearchResponse
 from backend.storage.repositories import DocumentRepository
 
@@ -26,11 +28,15 @@ def search(
 ) -> SearchResponse:
     validate_document_ids(request.document_ids, repository)
     settings = get_settings()
-    retriever = retriever_factory(request.retriever or settings.retrieval_mode)
     top_k = request.top_k or settings.retrieval_top_k
-
     started = time.perf_counter()
-    results = retriever.search(request.query, top_k, request.document_ids)
+    try:
+        retriever = retriever_factory(request.retriever or settings.retrieval_mode)
+        results = retriever.search(request.query, top_k, request.document_ids)
+    except RetrievalUnavailableError as exc:
+        raise api_error(503, "retrieval_unavailable", str(exc)) from exc
+    except LLMError as exc:  # the embedding API failed (e.g. rate limit) in dense-only mode
+        raise api_error(LLM_ERROR_STATUS.get(exc.code, 502), exc.code, exc.message) from exc
     latency_ms = (time.perf_counter() - started) * 1000
 
     return SearchResponse(

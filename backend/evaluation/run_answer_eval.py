@@ -1,6 +1,7 @@
 """Run every dataset question through the full answer pipeline and record the results.
 
-Run from the project root (uses DATA_DIR's indexes and the configured Gemini key):
+Run from the project root (uses the documents in the database named by DATABASE_URL, the
+local SQLite file by default, and the configured Gemini key):
     .\\.venv\\Scripts\\python.exe -m backend.evaluation.run_answer_eval
     .\\.venv\\Scripts\\python.exe -m backend.evaluation.run_answer_eval --limit 3
 
@@ -11,8 +12,9 @@ a pause, up to RATE_LIMIT_RETRIES times.
 
 For each question the run file records the final response and every generation attempt
 (claims with verdicts, and the passages each attempt saw), so claims can be compared
-before and after verification and reviewed by a human in the dashboard. The file contains
-passage text from your documents: evaluation/results/answers_*.json is gitignored.
+before and after verification and reviewed by a human in the web UI's Evaluation tab. The
+run is stored in the database and in evaluation/results/. It contains passage text from
+your documents: evaluation/results/answers_*.json is gitignored.
 """
 
 import argparse
@@ -106,7 +108,7 @@ def execute_answer_eval(
         "settings": {
             "llm_model": settings.llm_model, "thinking_level": settings.gemini_thinking_level,
             "retrieval_mode": settings.retrieval_mode, "retrieval_top_k": settings.retrieval_top_k,
-            "embedding_model": settings.embedding_model_name, "reranker_model": settings.reranker_model_name,
+            "embedding_model": settings.embedding_model_name,
             "verification_enabled": settings.verification_enabled,
             "max_recovery_attempts": settings.max_recovery_attempts,
             "recovery_top_k": settings.recovery_top_k, "unsupported_claim_policy": settings.unsupported_claim_policy,
@@ -125,11 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--requests-per-minute", type=int, default=settings.eval_requests_per_minute)
     args = parser.parse_args(argv)
 
-    from fastapi.testclient import TestClient
-
-    from backend.evaluation.run_retrieval_eval import save_run
-    from backend.main import create_app
-    from backend.storage.repositories import DocumentRepository
+    from backend.evaluation.run_retrieval_eval import open_app, save_run
+    from backend.storage.repositories import DocumentRepository, EvaluationRepository
 
     def report(done: int, total: int, record: dict) -> None:
         if record["response"]:
@@ -138,19 +137,20 @@ def main(argv: list[str] | None = None) -> int:
             outcome = f"ERROR {record['error']['code']}: {record['error'].get('detail') or record['error']['message']}"
         print(f"  [{done}/{total}] {record['question_id']}: {outcome}")
 
-    app = create_app()
-    with TestClient(app):
-        if app.state.retrieval is None or app.state.llm is None:
-            print("Retrieval or the LLM is unavailable (check GEMINI_API_KEY and the backend logs).", file=sys.stderr)
-            return 1
-        print(f"Evaluating at <= {args.requests_per_minute} LLM requests/minute "
-              f"(verification={'on' if settings.verification_enabled else 'off'}, "
-              f"max recovery attempts={settings.max_recovery_attempts}).")
-        run = execute_answer_eval(app.state.retrieval, DocumentRepository(app.state.db), app.state.llm, settings,
-                                  args.dataset, args.limit, args.requests_per_minute, progress=report)
+    app = open_app()
+    if app.state.llm is None:
+        print("The LLM is unavailable (check GEMINI_API_KEY).", file=sys.stderr)
+        return 1
+    print(f"Database: {settings.database_label}")
+    print(f"Evaluating at <= {args.requests_per_minute} LLM requests/minute "
+          f"(verification={'on' if settings.verification_enabled else 'off'}, "
+          f"max recovery attempts={settings.max_recovery_attempts}).")
+    run = execute_answer_eval(app.state.retrieval, DocumentRepository(app.state.db), app.state.llm, settings,
+                              args.dataset, args.limit, args.requests_per_minute, progress=report)
 
-    path = save_run(run, settings.eval_results_dir)
-    print(f"\nSaved {path}. Review its claims in the dashboard (Evaluation tab) to compute human-judged metrics.")
+    path = save_run(run, EvaluationRepository(app.state.db))
+    print(f"\nSaved {run['run_id']} to the database and {path}. Review its claims in the Evaluation tab "
+          "to compute human-judged metrics.")
     return 0
 
 

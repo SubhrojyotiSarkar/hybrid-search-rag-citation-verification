@@ -25,20 +25,24 @@ def test_health_reports_configuration(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["embedding_model"] == "sentence-transformers/all-MiniLM-L6-v2"
-    assert body["retrieval_ready"] is True
+    assert body["embedding_model"] == "gemini-embedding-001"
+    assert body["embeddings_configured"] is True
+    assert body["database"] == "sqlite"
     assert body["llm_configured"] is True
+
+
+def test_health_is_also_served_under_api(client):
+    # On Vercel every request reaches the function; the UI calls /api/health.
+    assert client.get("/api/health").json()["status"] == "ok"
 
 
 def test_health_never_exposes_api_key(client):
     assert FAKE_API_KEY not in client.get("/health").text
 
 
-def test_startup_creates_data_directories(client):
-    settings = get_settings()
-
-    assert settings.upload_dir.is_dir()
-    assert settings.index_dir.is_dir()
+def test_first_request_creates_the_local_database(client):
+    client.get("/health")
+    assert (get_settings().data_dir / "rag.db").is_file()
 
 
 # ---- Upload -----------------------------------------------------------------------------
@@ -49,11 +53,14 @@ def test_upload_extracts_chunks_and_indexes(client):
     assert response.status_code == 201
     doc = response.json()
     assert doc["status"] == "indexed"
-    assert client.get("/health").json()["indexed_vectors"] == doc["chunk_count"]
+    assert client.get("/health").json()["indexed_chunks"] == doc["chunk_count"]
     assert doc["page_count"] == 3
     assert doc["empty_pages"] == [2]
     assert doc["chunk_count"] >= 2
-    assert (get_settings().upload_dir / f"{doc['document_id']}.pdf").is_file()
+    pdf = client.get(f"/api/documents/{doc['document_id']}/file")
+    assert pdf.status_code == 200 and pdf.content == SAMPLE_PDF
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.headers["content-disposition"].startswith("inline")
 
     chunks = client.get(f"/api/documents/{doc['document_id']}/chunks").json()
     assert len(chunks) == doc["chunk_count"]
@@ -132,16 +139,28 @@ def test_unknown_document_returns_404(client):
 
 def test_delete_removes_document_chunks_and_file(client):
     doc = upload(client, SAMPLE_PDF).json()
-    file_path = get_settings().upload_dir / f"{doc['document_id']}.pdf"
-
     response = client.delete(f"/api/documents/{doc['document_id']}")
 
     assert response.status_code == 204
     assert client.get(f"/api/documents/{doc['document_id']}").status_code == 404
-    assert not file_path.exists()
+    assert client.get(f"/api/documents/{doc['document_id']}/file").status_code == 404
     # The same file can be uploaded again after deletion.
     assert upload(client, SAMPLE_PDF).status_code == 201
 
 
 def test_delete_unknown_document_returns_404(client):
     assert client.delete("/api/documents/doc_missing").status_code == 404
+
+
+def test_on_vercel_documents_with_too_many_chunks_are_refused(client, monkeypatch):
+    # The hosted version must embed an upload within one function call (free-tier quota).
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("MAX_DOCUMENT_CHUNKS", "1")
+    get_settings.cache_clear()
+
+    response = upload(client, SAMPLE_PDF)
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "document_too_long"
+    document = client.get(f"/api/documents/{response.json()['detail']['document_id']}").json()
+    assert document["status"] == "failed" and document["error_code"] == "document_too_long"

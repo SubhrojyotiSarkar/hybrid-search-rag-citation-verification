@@ -14,6 +14,8 @@ from backend.evaluation.citation_metrics import (
     save_review,
 )
 from backend.generation.llm_client import SlidingWindowRateLimiter
+from backend.storage.database import Database
+from backend.storage.repositories import EvaluationRepository
 
 
 def claim(claim_id, status, attempt=1, labels=("S1",), quote_failed=False):
@@ -135,19 +137,28 @@ def test_empty_run_gives_null_rates_not_errors():
     assert metrics["human"]["before_verification"]["citation_precision"] is None
 
 
-def test_reviews_are_saved_updated_and_deleted(tmp_path):
-    save_review(tmp_path, "answers_x", "q1/a1/claim_001", "supported", " ok ")
-    save_review(tmp_path, "answers_x", "q1/a1/claim_001", "contradicted")
-    reviews = load_reviews(tmp_path, "answers_x")
-    assert reviews["q1/a1/claim_001"]["human_verdict"] == "contradicted"
+def temp_repository(tmp_path) -> EvaluationRepository:
+    db = Database(f"sqlite:///{(tmp_path / 'app.db').as_posix()}")
+    db.initialize()
+    return EvaluationRepository(db)
 
-    save_review(tmp_path, "answers_x", "q1/a1/claim_001", None)
-    assert load_reviews(tmp_path, "answers_x") == {}
+
+def test_reviews_are_saved_updated_and_deleted(tmp_path):
+    repository = temp_repository(tmp_path)
+    repository.save_run({"run_id": "answers_x", "questions": []})
+    save_review(repository, "answers_x", "q1/a1/claim_001", "supported", " ok ")
+    save_review(repository, "answers_x", "q1/a1/claim_001", "contradicted")
+    reviews = load_reviews(repository, "answers_x")
+    assert reviews["q1/a1/claim_001"]["human_verdict"] == "contradicted"
+    assert reviews["q1/a1/claim_001"]["notes"] == ""
+
+    save_review(repository, "answers_x", "q1/a1/claim_001", None)
+    assert load_reviews(repository, "answers_x") == {}
 
 
 def test_invalid_verdict_is_rejected(tmp_path):
     with pytest.raises(ValueError):
-        save_review(tmp_path, "answers_x", "k", "probably")
+        save_review(temp_repository(tmp_path), "answers_x", "k", "probably")
 
 
 def test_claim_key_format():
@@ -182,10 +193,15 @@ def test_rate_limiter_rejects_nonpositive_limits():
 
 # ---- API --------------------------------------------------------------------------------------
 
+def app_repository() -> EvaluationRepository:
+    """The evaluation tables of the (temporary) database the app under test uses."""
+    db = Database(get_settings().database_location)
+    db.initialize()
+    return EvaluationRepository(db)
+
+
 def write_run(run: dict) -> None:
-    results = get_settings().eval_results_dir
-    results.mkdir(parents=True, exist_ok=True)
-    (results / f"{run['run_id']}.json").write_text(json.dumps(run), encoding="utf-8")
+    app_repository().save_run(run)
 
 
 def test_evaluation_api_lists_runs_and_saves_reviews(client):
@@ -208,8 +224,9 @@ def test_evaluation_api_lists_runs_and_saves_reviews(client):
                        json={"key": "q1/a1/claim_001", "human_verdict": "supported", "notes": "checked p194"}).json()
     assert saved["reviewed_claims"] == 1
     assert saved["metrics"]["human"]["before_verification"]["reviewed"] == 1
-    # Reviews live outside the run file, so re-running never overwrites them.
-    assert (get_settings().eval_reviews_dir / f"{run['run_id']}.json").is_file()
+    # Reviews are stored apart from the run, so saving the run again never overwrites them.
+    write_run(run)
+    assert app_repository().reviews(run["run_id"])["q1/a1/claim_001"]["notes"] == "checked p194"
 
 
 @pytest.mark.parametrize(("payload", "status"), [

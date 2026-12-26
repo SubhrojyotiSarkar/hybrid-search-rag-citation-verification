@@ -1,33 +1,37 @@
-"""FastAPI entry point.
+"""FastAPI entry point (local: uvicorn; Vercel: api/index.py imports `app`).
 
-Run from the project root:
+Run locally from the project root:
     .\\.venv\\Scripts\\python.exe -m uvicorn backend.main:app --reload
+then open http://127.0.0.1:8000 (the web UI in public/ is served by this app locally;
+on Vercel it is served by Vercel's CDN).
+
+Services (database, embedder, LLM client, auth) are created on the first request rather
+than in a startup hook: serverless platforms create and discard instances freely, and the
+instance must work whichever request arrives first. Creation is cheap: no model is loaded.
 """
 
 import logging
+import os
+import threading
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from backend.api import auth as auth_routes
 from backend.api import chat, documents, evaluation, search
 from backend.api.dependencies import get_principal
-from backend.auth import AuthContext, build_auth
-from backend.config import get_settings
-from backend.logging_config import configure_logging, new_request_id, request_id_var
-from backend.evaluation.jobs import JobManager
+from backend.auth import AuthConfigurationError, build_auth
+from backend.config import PROJECT_ROOT, get_settings
 from backend.generation.llm_client import LLMClient, create_llm_client
-from backend.ingestion.chunker import HuggingFaceTokenizer, Tokenizer
-from backend.ingestion.pipeline import reconcile_index
-from backend.retrieval.bm25_search import BM25Index
-from backend.retrieval.embeddings import Embedder, SentenceTransformerEmbedder
+from backend.ingestion.chunker import RegexTokenizer, Tokenizer
+from backend.logging_config import configure_logging, new_request_id, request_id_var
+from backend.retrieval.embeddings import Embedder, GeminiEmbedder
 from backend.retrieval.hybrid_search import RetrievalServices
-from backend.retrieval.reranker import CrossEncoderReranker, Reranker
-from backend.retrieval.vector_store import FaissVectorStore
-from backend.schemas import HealthResponse
+from backend.retrieval.index_cache import IndexCache
+from backend.schemas import DocumentStatus, HealthResponse
 from backend.storage.database import Database
 from backend.storage.repositories import DocumentRepository
 
@@ -35,79 +39,68 @@ configure_logging(get_settings().log_level)
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("backend.access")
 
+PUBLIC_DIR = PROJECT_ROOT / "public"
+
 
 def create_app(
     embedder: Embedder | None = None,
     tokenizer: Tokenizer | None = None,
     llm_client: LLMClient | None = None,
-    reranker: Reranker | None = None,
+    public_dir: Path | None = PUBLIC_DIR,
 ) -> FastAPI:
-    """Build the app. Tests pass lightweight fakes; production loads the real models."""
+    """Build the app. Tests pass lightweight fakes; production uses the Gemini API."""
+    app = FastAPI(title="Hybrid-Search RAG with Citation Verification", version=get_settings().app_version)
+    app.state.ready = False
+    init_lock = threading.Lock()
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Everything expensive is loaded once here, not on every request.
+    def initialize() -> None:
         settings = get_settings()
-        settings.ensure_directories()
-        logger.info("Data directory: %s", settings.data_dir)
+        db = Database(settings.database_location)
+        db.initialize()
+        logger.info("Database: %s", settings.database_label)
 
-        # Login first: if it is enabled but misconfigured, refuse to start (fail closed)
-        # rather than serve an unprotected app.
-        app.state.auth = build_auth(settings)
-        if app.state.auth.enabled:
-            logger.info("Login enabled: %d account(s) in %s", len(app.state.auth.users.list_users()),
-                        settings.auth_users_path)
-        else:
+        # Fail closed: if login is enabled but misconfigured, build_auth raises and every
+        # request gets a 500 rather than an unprotected app.
+        auth = build_auth(settings, db)
+        if not auth.enabled:
             logger.warning("Login is DISABLED (AUTH_ENABLED=false): anyone who can reach this server has "
-                           "full access. Enable it before exposing the app beyond your own machine.")
+                           "full access. Enable it before exposing the app.")
 
-        app.state.db = Database(settings.database_path)
-        app.state.db.initialize()
-        # Lazy: tokenizer files are downloaded on the first upload, not at startup.
-        app.state.tokenizer = tokenizer or HuggingFaceTokenizer(settings.embedding_model_name)
-
-        # If the embedding model or index cannot be loaded, the app still starts so that
-        # document listing works; retrieval endpoints then return 503 instead of crashing.
-        app.state.retrieval = None
-        try:
-            repository = DocumentRepository(app.state.db)
-            active_embedder = embedder or SentenceTransformerEmbedder(
-                settings.embedding_model_name, settings.embedding_batch_size
+        active_embedder = embedder
+        if active_embedder is None and settings.llm_configured:
+            active_embedder = GeminiEmbedder(
+                settings.gemini_api_key.get_secret_value(), settings.embedding_model_name,
+                settings.embedding_dimensions, settings.embedding_batch_size, settings.llm_timeout_seconds,
+                texts_per_minute=settings.embedding_requests_per_minute,
             )
-            store = FaissVectorStore.open(settings.index_dir, active_embedder.model_name, active_embedder.dimension)
-            reconcile_index(repository, store, active_embedder)
-            # BM25 is rebuilt from SQLite on every start (after reconciliation, so it sees
-            # exactly the INDEXED documents that FAISS holds).
-            bm25_index = BM25Index(settings.bm25_k1, settings.bm25_b)
-            bm25_index.add(repository.indexed_chunk_texts())
-            logger.info("BM25 index built over %d chunks", bm25_index.count)
-            # Lazy: the cross-encoder loads on the first reranked query, not at startup.
-            active_reranker = reranker or CrossEncoderReranker(
-                settings.reranker_model_name, settings.reranker_batch_size
-            )
-            app.state.retrieval = RetrievalServices(active_embedder, store, bm25_index, active_reranker)
-        except Exception:
-            logger.exception("Retrieval is unavailable: embedding model or index failed to load")
+        if active_embedder is None:
+            logger.warning("No GEMINI_API_KEY: uploads and dense search are unavailable (BM25 still works).")
 
-        # Constructing the client makes no network call; a bad key surfaces on first use.
-        # A misconfigured provider disables question answering instead of stopping the app.
         try:
-            app.state.llm = llm_client or create_llm_client(settings)
+            llm = llm_client or create_llm_client(settings)
         except ValueError as exc:
-            logger.error("LLM is unavailable: %s. Set LLM_PROVIDER=gemini in .env.", exc)
-            app.state.llm = None
-        if app.state.llm is None:
+            logger.error("LLM is unavailable: %s", exc)
+            llm = None
+        if llm is None:
             logger.warning("No LLM configured (GEMINI_API_KEY); question answering will be unavailable.")
-        else:
-            logger.info(
-                "LLM: %s / %s (thinking_level=%s)",
-                settings.llm_provider, settings.llm_model, settings.gemini_thinking_level,
-            )
-        yield
 
-    app = FastAPI(
-        title="Hybrid-Search RAG with Citation Verification", version=get_settings().app_version, lifespan=lifespan
-    )
+        dimension = getattr(active_embedder, "dimension", settings.embedding_dimensions)
+        app.state.db = db
+        app.state.auth = auth
+        app.state.tokenizer = tokenizer or RegexTokenizer()
+        app.state.retrieval = RetrievalServices(active_embedder, IndexCache(dimension, settings.bm25_k1, settings.bm25_b))
+        app.state.llm = llm
+        app.state.ready = True
+
+    def ensure_initialized() -> None:
+        if app.state.ready:
+            return
+        with init_lock:
+            if not app.state.ready:
+                initialize()
+
+    app.state.ensure_initialized = ensure_initialized  # used by the CLI tools
+
     # Every /api route needs a logged-in user (no-op while login is disabled); routes that
     # change data additionally require an admin (declared on the routes themselves).
     logged_in = [Depends(get_principal)]
@@ -116,8 +109,6 @@ def create_app(
     app.include_router(search.router, dependencies=logged_in)
     app.include_router(chat.router, dependencies=logged_in)
     app.include_router(evaluation.router, dependencies=logged_in)
-    app.state.jobs = JobManager()  # background evaluation runs (one at a time)
-    app.state.auth = AuthContext(enabled=False)  # replaced at startup by build_auth()
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -127,7 +118,14 @@ def create_app(
         token = request_id_var.set(request_id)
         started = time.perf_counter()
         try:
+            if request.url.path.startswith("/api") or request.url.path == "/health":
+                ensure_initialized()
             response = await call_next(request)
+        except AuthConfigurationError as exc:
+            logger.error("Refusing requests: %s", exc)
+            response = JSONResponse(status_code=500, content={"detail": {
+                "code": "auth_misconfigured", "message": "Login is enabled but not configured on the server.",
+                "request_id": request_id}})
         except Exception:
             # Full details go to the log only; the client gets a stable code and the ID.
             logger.exception("Unhandled error in %s %s", request.method, request.url.path)
@@ -142,27 +140,37 @@ def create_app(
         response.headers["X-Request-ID"] = request_id
         return response
 
-    @app.get("/health", response_model=HealthResponse)
     def health(request: Request) -> HealthResponse:
         """Liveness check that also reports the active configuration (never secrets)."""
         settings = get_settings()
-        retrieval = request.app.state.retrieval
+        state = request.app.state
+        indexed = [d for d in DocumentRepository(state.db).list_all() if d.status == DocumentStatus.INDEXED]
+        embeddings = state.retrieval.embedder is not None
         return HealthResponse(
-            status="ok" if retrieval is not None else "degraded",
+            status="ok" if embeddings else "degraded",
             app_version=settings.app_version,
+            database="sqlite" if settings.database_location.startswith("sqlite") else "postgres",
             embedding_model=settings.embedding_model_name,
-            retrieval_ready=retrieval is not None,
+            embeddings_configured=embeddings,
             retrieval_mode=settings.retrieval_mode,
-            auth_enabled=request.app.state.auth.enabled,
-            indexed_vectors=retrieval.vector_store.count if retrieval else 0,
-            bm25_chunks=retrieval.bm25_index.count if retrieval else 0,
-            reranker_model=settings.reranker_model_name,
-            reranker_loaded=bool(retrieval and getattr(retrieval.reranker, "loaded", True)),
+            auth_enabled=state.auth.enabled,
+            indexed_documents=len(indexed),
+            indexed_chunks=sum(d.chunk_count for d in indexed),
             llm_provider=settings.llm_provider,
             llm_model=settings.llm_model,
-            llm_configured=request.app.state.llm is not None,
+            llm_configured=state.llm is not None,
         )
 
+    app.add_api_route("/health", health, methods=["GET"], response_model=HealthResponse)
+    app.add_api_route("/api/health", health, methods=["GET"], response_model=HealthResponse)
+
+    if os.environ.get("VERCEL"):
+        # Vercel's CDN serves public/ (e.g. /index.html); this only catches "/" if it
+        # reaches the function.
+        app.add_api_route("/", lambda: RedirectResponse("/index.html"), methods=["GET"], include_in_schema=False)
+    elif public_dir is not None and public_dir.is_dir():
+        # Locally, this app serves the web UI too.
+        app.mount("/", StaticFiles(directory=public_dir, html=True), name="ui")
     return app
 
 

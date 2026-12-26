@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hybrid-Search RAG with Citation Verification</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Hybrid-Search RAG <span class="muted">with Citation Verification</span></h1>
+      <p class="muted small">Answers from your PDFs, every claim cited and independently checked against its source.</p>
+    </div>
+    <div id="session" class="small"></div>
+  </header>
+
+  <div id="banner" class="banner hidden" role="alert"></div>
+
+  <section id="login" class="card narrow hidden">
+    <h2>Log in</h2>
+    <form id="login-form">
+      <label>Username <input id="login-username" autocomplete="username" required></label>
+      <label>Password <input id="login-password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Log in</button>
+      <p id="login-error" class="error"></p>
+    </form>
+  </section>
+
+  <main id="app" class="hidden">
+    <nav id="tabs">
+      <button data-tab="ask" class="active">Ask</button>
+      <button data-tab="documents">Documents</button>
+      <button data-tab="retrieval">Retrieval inspector</button>
+      <button data-tab="evaluation">Evaluation</button>
+    </nav>
+
+    <section id="tab-ask" class="tab">
+      <div class="card">
+        <form id="ask-form">
+          <label>Question
+            <textarea id="ask-question" rows="3" maxlength="2000" required
+                      placeholder="e.g. What RMSE did the linear-kernel SVR achieve for GOOGL?"></textarea>
+          </label>
+          <details>
+            <summary>Limit to documents</summary>
+            <div id="ask-documents" class="checklist"></div>
+          </details>
+          <button type="submit" id="ask-submit">Ask</button>
+          <span class="muted small">Takes 10–60 s: answer generation, then independent verification of every claim.</span>
+        </form>
+      </div>
+      <div id="ask-result"></div>
+    </section>
+
+    <section id="tab-documents" class="tab hidden">
+      <div id="upload-card" class="card hidden">
+        <h2>Upload a PDF</h2>
+        <form id="upload-form">
+          <input type="file" id="upload-file" accept="application/pdf,.pdf" required>
+          <button type="submit" id="upload-submit">Upload and index</button>
+          <span class="muted small">Max 4 MB (hosting limit). Text PDFs only; scanned pages need OCR.</span>
+        </form>
+        <p id="upload-status" class="small"></p>
+      </div>
+      <div class="card">
+        <h2>Documents <button id="documents-refresh" class="link">refresh</button></h2>
+        <div id="documents-list"></div>
+      </div>
+      <div id="chunks-view"></div>
+    </section>
+
+    <section id="tab-retrieval" class="tab hidden">
+      <div class="card">
+        <p class="muted small">See exactly what each retriever returns for a query, without calling the LLM.</p>
+        <form id="search-form" class="row">
+          <input id="search-query" placeholder="Query" required maxlength="2000">
+          <select id="search-mode">
+            <option value="hybrid">hybrid (dense + BM25, RRF)</option>
+            <option value="dense">dense (Gemini embeddings)</option>
+            <option value="bm25">BM25 (keywords)</option>
+          </select>
+          <input id="search-topk" type="number" min="1" max="50" value="8" title="top k">
+          <button type="submit">Search</button>
+        </form>
+      </div>
+      <div id="search-result"></div>
+    </section>
+
+    <section id="tab-evaluation" class="tab hidden">
+      <div class="card">
+        <h2>Evaluation</h2>
+        <p class="muted small">Runs are produced offline by the evaluation scripts and stored in the database.
+          Verifier-judged numbers are not ground truth; human-judged numbers come only from reviewed claims.</p>
+        <div id="dataset-summary" class="small"></div>
+        <div id="runs-list"></div>
+      </div>
+      <div id="run-view"></div>
+    </section>
+  </main>
+
+  <footer class="muted small">
+    Dense + BM25 retrieval fused with Reciprocal Rank Fusion · Gemini answers with claim-level citations ·
+    independent verifier with code-checked evidence quotes · bounded recovery and abstention.
+    <span id="health"></span>
+  </footer>
+</body>
+</html>

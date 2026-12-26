@@ -1,12 +1,17 @@
 # Secrets
 .env
+.env.*
+!.env.example
 
-# Generated data: uploads, indexes, SQLite database
+# Local data: SQLite database (documents, PDFs, accounts)
 data/
 
-# Answer-evaluation runs contain passage text from your documents. Retrieval runs and
-# human reviews (evaluation/reviews/) contain no document text and are tracked.
+# Answer-evaluation runs contain passage text from your documents. Retrieval runs contain
+# no document text and are tracked.
 evaluation/results/answers_*.json
+
+# Vercel CLI
+.vercel/
 
 # Python
 .venv/

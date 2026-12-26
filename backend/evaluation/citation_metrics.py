@@ -17,10 +17,7 @@ Definitions (claim level):
 - correct abstention = an unanswerable question answered with insufficient_evidence
 """
 
-import json
 import statistics
-from datetime import UTC, datetime
-from pathlib import Path
 
 VERDICTS = ("supported", "contradicted", "insufficient_evidence")
 LATENCY_FIELDS = ("retrieval_ms", "generation_ms", "verification_ms", "total_ms", "llm_calls",
@@ -157,31 +154,17 @@ def compute_answer_metrics(run: dict, reviews: dict[str, dict]) -> dict:
 
 
 # ---- review storage -----------------------------------------------------------------------
+# Reviews live in the database (evaluation_reviews), separate from the run, so re-running
+# an evaluation never overwrites them.
 
-def reviews_path(reviews_dir: Path, run_id: str) -> Path:
-    return reviews_dir / f"{run_id}.json"
-
-
-def load_reviews(reviews_dir: Path, run_id: str) -> dict[str, dict]:
-    path = reviews_path(reviews_dir, run_id)
-    if not path.exists():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8")).get("reviews", {})
+def load_reviews(repository, run_id: str) -> dict[str, dict]:
+    """repository: backend.storage.repositories.EvaluationRepository."""
+    return repository.reviews(run_id)
 
 
-def save_review(reviews_dir: Path, run_id: str, key: str, human_verdict: str | None, notes: str = "") -> dict[str, dict]:
-    """Add, change or (with human_verdict=None) delete one review. Written atomically."""
+def save_review(repository, run_id: str, key: str, human_verdict: str | None, notes: str = "") -> dict[str, dict]:
+    """Add, change or (with human_verdict=None) delete one review; returns all reviews of the run."""
     if human_verdict is not None and human_verdict not in VERDICTS:
         raise ValueError(f"human_verdict must be one of {VERDICTS}")
-    reviews = load_reviews(reviews_dir, run_id)
-    if human_verdict is None:
-        reviews.pop(key, None)
-    else:
-        reviews[key] = {"human_verdict": human_verdict, "notes": notes.strip(),
-                        "reviewed_at": datetime.now(UTC).isoformat(timespec="seconds")}
-    reviews_dir.mkdir(parents=True, exist_ok=True)
-    path = reviews_path(reviews_dir, run_id)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"run_id": run_id, "reviews": dict(sorted(reviews.items()))}, indent=2), encoding="utf-8")
-    tmp.replace(path)
-    return reviews
+    repository.save_review(run_id, key, human_verdict, notes)
+    return repository.reviews(run_id)

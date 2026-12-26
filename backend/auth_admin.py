@@ -8,8 +8,11 @@ Run from the project root:
     .\\.venv\\Scripts\\python.exe -m backend.auth_admin remove-user recruiter
 
 Passwords are typed at a hidden prompt (never as arguments, which would end up in shell
-history) and stored only as salted scrypt hashes in AUTH_USERS_FILE (default
-data/users.json, which is gitignored). Adding an existing user resets their password and
+history) and stored only as salted scrypt hashes in the database named by DATABASE_URL
+(default: the local SQLite file). To manage the accounts of the deployed site, set
+DATABASE_URL to the Neon connection string for the command, e.g. in PowerShell:
+    $env:DATABASE_URL = "postgresql://..."; .\\.venv\\Scripts\\python.exe -m backend.auth_admin list-users
+Adding an existing user resets their password and
 role. Changes take effect immediately, including for already logged-in users: a removed
 user's tokens stop working.
 """
@@ -20,6 +23,8 @@ import sys
 
 from backend.auth import MIN_PASSWORD_LENGTH, ROLES, UserStore, generate_secret_key, validate_new_credentials
 from backend.config import get_settings
+from backend.storage.database import Database
+from backend.storage.repositories import UserRepository
 
 
 def main(argv: list[str] | None = None, prompt=getpass.getpass) -> int:
@@ -39,13 +44,17 @@ def main(argv: list[str] | None = None, prompt=getpass.getpass) -> int:
         print(f"AUTH_SECRET_KEY={generate_secret_key()}")
         return 0
 
-    store = UserStore(get_settings().auth_users_path)
+    settings = get_settings()
+    database = Database(settings.database_location)
+    database.initialize()
+    store = UserStore(UserRepository(database))
+    where = settings.database_label
     if args.command == "list-users":
         users = store.list_users()
         for name, role in sorted(users.items()):
             print(f"{name:32} {role}")
         if not users:
-            print(f"No users in {store.path}.")
+            print(f"No users in {where}.")
         return 0
 
     if args.command == "remove-user":
@@ -67,7 +76,7 @@ def main(argv: list[str] | None = None, prompt=getpass.getpass) -> int:
         return 1
     existed = username in store.list_users()
     store.add_user(username, password, args.role)
-    print(f"{'Updated' if existed else 'Created'} {username} ({args.role}) in {store.path}.")
+    print(f"{'Updated' if existed else 'Created'} {username} ({args.role}) in {where}.")
     return 0
 
 

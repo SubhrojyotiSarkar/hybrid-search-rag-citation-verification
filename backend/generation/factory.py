@@ -17,6 +17,7 @@ def build_answer_generator(
         max_attempts=settings.max_recovery_attempts,
         recovery_top_k=settings.recovery_top_k,
         policy=settings.unsupported_claim_policy,
+        time_budget_seconds=settings.effective_answer_time_budget,
     )
     retriever = build_retriever(settings.retrieval_mode, services, repository, settings)
     return AnswerGenerator(retriever, llm, settings.retrieval_top_k, verifier, recovery)

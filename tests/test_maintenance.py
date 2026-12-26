@@ -1,9 +1,11 @@
-"""Re-processing documents in place, index rebuilding and the consistency status."""
+"""Re-processing documents in place and the consistency status."""
 
 from fastapi.testclient import TestClient
+from sqlalchemy import delete, update
 
 from backend.config import get_settings
-from backend.maintenance import index_status, rebuild_index, reprocess_documents
+from backend.maintenance import index_status, reprocess_documents
+from backend.storage.database import chunks, document_files
 from tests.test_retrieval import TABLE_PAPER
 
 
@@ -13,6 +15,11 @@ def start(app_factory):
     client.__enter__()
     doc = client.post("/api/documents/upload", files={"file": ("paper.pdf", TABLE_PAPER, "application/pdf")}).json()
     return app, client, doc
+
+
+def set_stored_file(app, document_id, content):
+    with app.state.db.connect() as conn:
+        conn.execute(update(document_files).where(document_files.c.document_id == document_id).values(content=content))
 
 
 def test_reprocess_keeps_document_id_and_applies_new_chunking(app_factory, monkeypatch):
@@ -42,7 +49,7 @@ def test_reprocess_failure_leaves_old_chunks_searchable(app_factory):
     app, client, doc = start(app_factory)
     try:
         chunks = client.get(f"/api/documents/{doc['document_id']}/chunks").json()
-        (get_settings().upload_dir / f"{doc['document_id']}.pdf").write_bytes(b"%PDF-1.7 corrupted")
+        set_stored_file(app, doc["document_id"], b"%PDF-1.7 corrupted")
 
         response = client.post(f"/api/documents/{doc['document_id']}/reprocess")
 
@@ -57,7 +64,8 @@ def test_reprocess_failure_leaves_old_chunks_searchable(app_factory):
 def test_reprocess_reports_missing_file_and_unknown_document(app_factory):
     app, client, doc = start(app_factory)
     try:
-        (get_settings().upload_dir / f"{doc['document_id']}.pdf").unlink()
+        with app.state.db.connect() as conn:
+            conn.execute(delete(document_files).where(document_files.c.document_id == doc["document_id"]))
         assert client.post(f"/api/documents/{doc['document_id']}/reprocess").json()["detail"]["code"] == "file_missing"
         assert client.post("/api/documents/doc_missing/reprocess").status_code == 404
     finally:
@@ -75,17 +83,20 @@ def test_reprocess_all_continues_after_a_failure(app_factory):
         client.__exit__(None, None, None)
 
 
-def test_rebuild_index_restores_every_vector(app_factory):
+def test_status_reports_chunks_without_a_valid_embedding(app_factory):
     app, client, doc = start(app_factory)
     try:
-        expected = index_status(app)["chunks_expected_in_index"]
-        app.state.retrieval.vector_store.remove(list(app.state.retrieval.vector_store.ids())[:2])
-        assert index_status(app)["missing_from_faiss"] == 2
-
-        result = rebuild_index(app)
-
-        assert result["vectors"] == expected
         status = index_status(app)
-        assert status["consistent"] is True and status["faiss_vectors"] == expected
+        assert status["consistent"] is True and status["indexed_chunks"] == doc["chunk_count"]
+
+        with app.state.db.connect() as conn:
+            first = conn.execute(chunks.select().limit(1)).first()
+            conn.execute(update(chunks).where(chunks.c.vector_id == first.vector_id).values(embedding=None))
+
+        status = index_status(app)
+        assert status["chunks_without_valid_embedding"] == 1 and status["consistent"] is False
+        # Re-processing re-embeds every chunk.
+        assert reprocess_documents(app, None)[0]["ok"] is True
+        assert index_status(app)["consistent"] is True
     finally:
         client.__exit__(None, None, None)

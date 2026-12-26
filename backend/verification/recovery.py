@@ -13,12 +13,18 @@ previous (already verified) attempt.
 """
 
 import logging
+import time
 
 from backend.generation.answer_generator import AnswerGenerator, Attempt
 from backend.generation.llm_client import LLMError, LLMUsage
 from backend.schemas import AskResponse, OverallStatus, VerificationStatus, VerificationSummary
 
 logger = logging.getLogger(__name__)
+
+
+def _elapsed(generator: AnswerGenerator) -> float:
+    """Seconds since the current answer() started (patched in tests)."""
+    return time.perf_counter() - generator.started
 
 
 def _verify(generator: AnswerGenerator, attempt: Attempt, usage: LLMUsage) -> None:
@@ -31,12 +37,32 @@ def run_recovery(
     generator: AnswerGenerator, question: str, document_ids, first: Attempt, usage: LLMUsage, timings
 ) -> tuple[list[Attempt], str | None]:
     """Verify, then retry within the budget. Returns all attempts and any recovery error."""
+    config = generator.recovery
+    if config.time_budget_seconds is not None:
+        elapsed = _elapsed(generator)
+        # Verification usually takes less time than generation; if generation alone used
+        # most of the budget, return the answer unverified rather than be cut off.
+        if elapsed > config.time_budget_seconds * 0.6:
+            logger.warning("Verification skipped: generation took %.0f s of a %.0f s budget",
+                           elapsed, config.time_budget_seconds)
+            from backend.verification.citation_verifier import _mark_failed
+
+            for claim in first.claims:
+                _mark_failed(claim, "Verification skipped: not enough time left (the model was slow).")
+            first.verified, first.error = False, "verification skipped: not enough time left"
+            return [first], None
     _verify(generator, first, usage)
     attempts = [first]
-    config = generator.recovery
     current = first
     while current.verified and current.unresolved and len(attempts) <= config.max_attempts:
         number = len(attempts) + 1
+        if config.time_budget_seconds is not None:
+            elapsed = _elapsed(generator)
+            per_attempt = elapsed / len(attempts)  # generation + verification, so far
+            if elapsed + per_attempt > config.time_budget_seconds:
+                logger.warning("Recovery skipped: %.0f s used, ~%.0f s more needed, budget %.0f s",
+                               elapsed, per_attempt, config.time_budget_seconds)
+                return attempts, "recovery skipped: not enough time left for another attempt"
         logger.info("Attempt %d: %d unresolved claim(s); recovering", number - 1, len(current.unresolved))
         try:
             # More evidence than the first attempt; the same top passages keep the same labels.

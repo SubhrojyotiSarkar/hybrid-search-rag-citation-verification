@@ -4,8 +4,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import get_settings
-from backend.retrieval.vector_store import INDEX_FILENAME
-from tests.conftest import make_pdf
+from backend.generation.llm_client import LLMError
+from tests.conftest import FakeEmbedder, make_pdf
 
 ML_PDF = make_pdf(
     [
@@ -96,7 +96,7 @@ def test_deleted_document_is_no_longer_retrieved(client):
     body = search(client, "L2 regularization overfitting", top_k=5).json()
 
     assert all(r["chunk"]["document_id"] != ml["document_id"] for r in body["results"])
-    assert client.get("/health").json()["indexed_vectors"] == 1
+    assert client.get("/health").json()["indexed_chunks"] == 1
 
 
 def test_results_are_identical_after_restart(app_factory):
@@ -111,16 +111,38 @@ def test_results_are_identical_after_restart(app_factory):
     assert [r["chunk"]["chunk_id"] for r in after] == [r["chunk"]["chunk_id"] for r in before]
 
 
-def test_missing_index_is_rebuilt_from_sqlite(app_factory):
-    with TestClient(app_factory()) as client:
+def test_an_instance_sees_documents_uploaded_through_another(app_factory):
+    """Serverless: several instances share one database. An instance that already built
+    its in-memory indexes must notice uploads and deletes made by another instance."""
+    with TestClient(app_factory()) as first, TestClient(app_factory()) as second:
+        assert search(second, "gradient descent").json()["results"] == []  # builds its (empty) cache
+
+        document_id = upload(first, ML_PDF, "ml.pdf")["document_id"]
+        assert top_result(second, "gradient descent")["filename"] == "ml.pdf"
+
+        assert first.delete(f"/api/documents/{document_id}").status_code == 204
+        assert search(second, "gradient descent").json()["results"] == []
+
+
+class FailingQueryEmbedder(FakeEmbedder):
+    """Documents embed fine; query embedding fails, like a rate-limited embedding API."""
+
+    def encode_query(self, text):
+        raise LLMError("llm_rate_limited", "Rate limited.", retryable=True)
+
+
+def test_hybrid_falls_back_to_bm25_when_query_embedding_fails(app_factory):
+    with TestClient(app_factory(embedder=FailingQueryEmbedder())) as client:
         upload(client, ML_PDF, "ml.pdf")
-        expected = top_result(client, "gradient descent")
+        upload(client, COOKING_PDF, "cooking.pdf")
 
-    (get_settings().index_dir / INDEX_FILENAME).unlink()
+        results = search(client, "gradient descent", top_k=3, retriever="hybrid").json()["results"]
+        assert results[0]["chunk"]["filename"] == "ml.pdf"
+        assert all(set(r["component_ranks"]) == {"bm25"} for r in results)
 
-    with TestClient(app_factory()) as client:
-        assert client.get("/health").json()["indexed_vectors"] == 2
-        assert top_result(client, "gradient descent")["chunk_id"] == expected["chunk_id"]
+        dense = search(client, "gradient descent", top_k=3, retriever="dense")
+        assert dense.status_code == 429
+        assert dense.json()["detail"]["code"] == "llm_rate_limited"
 
 
 @pytest.mark.parametrize("mode", ["dense", "bm25", "hybrid"])
@@ -154,12 +176,12 @@ def test_bm25_returns_nothing_without_shared_words(client):
 
 def test_bm25_follows_uploads_and_deletes(client):
     ml = upload(client, ML_PDF, "ml.pdf")
-    assert client.get("/health").json()["bm25_chunks"] == 2
+    assert client.get("/health").json()["indexed_chunks"] == 2
 
     client.delete(f"/api/documents/{ml['document_id']}")
 
     assert search(client, "gradient descent", retriever="bm25").json()["results"] == []
-    assert client.get("/health").json()["bm25_chunks"] == 0
+    assert client.get("/health").json()["indexed_chunks"] == 0
 
 
 def test_bm25_is_rebuilt_after_restart(app_factory):
@@ -168,7 +190,7 @@ def test_bm25_is_rebuilt_after_restart(app_factory):
         before = search(client, "gradient descent", retriever="bm25").json()["results"]
 
     with TestClient(app_factory()) as client:
-        assert client.get("/health").json()["bm25_chunks"] == 2
+        assert client.get("/health").json()["indexed_chunks"] == 2
         after = search(client, "gradient descent", retriever="bm25").json()["results"]
 
     assert [r["chunk"]["chunk_id"] for r in after] == [r["chunk"]["chunk_id"] for r in before]
@@ -224,16 +246,3 @@ def test_table_row_is_retrieved_with_its_table_context(app_factory, monkeypatch)
         for mode in ("bm25", "hybrid"):
             results = search(client, question, top_k=3, retriever=mode).json()["results"]
             assert row_chunk["chunk_id"] in [r["chunk"]["chunk_id"] for r in results], mode
-
-
-def test_corrupt_index_is_rebuilt_from_sqlite(app_factory):
-    with TestClient(app_factory()) as client:
-        upload(client, ML_PDF, "ml.pdf")
-
-    (get_settings().index_dir / INDEX_FILENAME).write_bytes(b"garbage")
-
-    with TestClient(app_factory()) as client:
-        health = client.get("/health").json()
-        assert health["retrieval_ready"] is True
-        assert health["indexed_vectors"] == 2
-        assert top_result(client, "regularization")["filename"] == "ml.pdf"

@@ -1,7 +1,7 @@
 """FastAPI dependencies shared by the routers.
 
-Long-lived services (database, tokenizer, embedder, FAISS store, BM25 index) are created
-once at startup and kept on app.state; these functions hand them to request handlers.
+Services (database, tokenizer, embedder, index cache, LLM client) are created on the
+first request and kept on app.state; these functions hand them to request handlers.
 """
 
 from collections.abc import Callable
@@ -84,13 +84,7 @@ def get_repository(request: Request) -> DocumentRepository:
 
 
 def get_retrieval_services(request: Request) -> RetrievalServices:
-    services = request.app.state.retrieval
-    if services is None:
-        raise api_error(
-            503, "retrieval_unavailable",
-            "The embedding model or search index is unavailable. Check the backend logs.",
-        )
-    return services
+    return request.app.state.retrieval
 
 
 def get_pipeline(
@@ -98,10 +92,7 @@ def get_pipeline(
     repository: DocumentRepository = Depends(get_repository),
     services: RetrievalServices = Depends(get_retrieval_services),
 ) -> IngestionPipeline:
-    return IngestionPipeline(
-        get_settings(), repository, request.app.state.tokenizer,
-        services.embedder, services.vector_store, services.bm25_index,
-    )
+    return IngestionPipeline(get_settings(), repository, request.app.state.tokenizer, services.embedder)
 
 
 def get_retriever_factory(
@@ -118,7 +109,7 @@ def get_llm_client(request: Request) -> LLMClient:
     if llm is None:
         raise api_error(
             503, "llm_not_configured",
-            "No LLM is configured. Set GEMINI_API_KEY (and LLM_PROVIDER=gemini) in .env and restart the backend.",
+            "No LLM is configured. Set GEMINI_API_KEY (in .env locally, or in the Vercel project settings).",
         )
     return llm
 
