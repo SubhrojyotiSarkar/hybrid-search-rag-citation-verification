@@ -32,6 +32,7 @@ class HealthResponse(BaseModel):
     llm_provider: str
     llm_model: str
     llm_configured: bool
+    max_upload_mb: float
 
 
 class DocumentStatus(StrEnum):

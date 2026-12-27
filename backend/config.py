@@ -18,6 +18,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 VERCEL_MAX_UPLOAD_MB = 4.0  # Vercel rejects request bodies over 4.5 MB (multipart adds overhead)
+VERCEL_MAX_DOCUMENT_CHUNKS = 250
 
 logger = logging.getLogger(__name__)
 
@@ -64,9 +65,10 @@ class Settings(BaseSettings):
     embedding_batch_size: int = Field(default=50, gt=0, le=100)
     # Free tier: 100 embedded texts per minute (each text counts as one request).
     embedding_requests_per_minute: int = Field(default=90, gt=0)
-    # On Vercel an upload must be embedded within one function call (300 s): at 90 texts
-    # per minute, 250 chunks take about 3 minutes. Larger documents are refused up front.
-    max_document_chunks: int = Field(default=250, gt=0)
+    # An upload is embedded within its request: at 90 texts per minute, 250 chunks take
+    # about 3 minutes. Larger documents are refused up front when a limit applies. Unset
+    # means no limit, except on Vercel (300 s per function call), where it is 250.
+    max_document_chunks: int | None = Field(default=None, gt=0)
 
     # Retrieval. retrieval_top_k passages are sent to the LLM.
     retrieval_mode: Literal["dense", "bm25", "hybrid"] = "hybrid"
@@ -91,6 +93,10 @@ class Settings(BaseSettings):
     # On Vercel (300 s per request), recovery is skipped when another attempt would not
     # finish within this many seconds. Not applied locally, so evaluations stay comparable.
     answer_time_budget_seconds: float = Field(default=230, gt=0)
+
+    # Browser origins allowed to call the API from another site (comma-separated), e.g. the
+    # Cloudflare Pages address of the UI. Empty: only same-site pages (the UI this app serves).
+    cors_allow_origins: str = ""
 
     # Login. Off by default for local development; turn it on before exposing the app.
     # With it on, requests fail closed (500) unless a secret key and an admin exist.
@@ -168,7 +174,13 @@ class Settings(BaseSettings):
 
     @property
     def effective_max_document_chunks(self) -> int | None:
-        return self.max_document_chunks if os.environ.get("VERCEL") else None
+        if self.max_document_chunks is not None:
+            return self.max_document_chunks
+        return VERCEL_MAX_DOCUMENT_CHUNKS if os.environ.get("VERCEL") else None
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip().rstrip("/") for o in self.cors_allow_origins.split(",") if o.strip()]
 
     @property
     def effective_answer_time_budget(self) -> float | None:

@@ -1,4 +1,4 @@
-# Production dependencies (installed by Vercel). Local development and tests:
+# Production dependencies (installed by Render or Vercel). Local development and tests:
 #   .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 fastapi==0.143.0
 python-multipart==0.0.32
@@ -10,3 +10,4 @@ numpy==2.4.6
 google-genai==2.30.0
 sqlalchemy==2.1.10
 psycopg[binary]==3.3.11
+uvicorn==0.54.0

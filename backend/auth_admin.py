@@ -23,7 +23,7 @@ import sys
 
 from backend.auth import MIN_PASSWORD_LENGTH, ROLES, UserStore, generate_secret_key, validate_new_credentials
 from backend.config import get_settings
-from backend.storage.database import Database
+from backend.storage.database import Database, InvalidDatabaseUrlError
 from backend.storage.repositories import UserRepository
 
 
@@ -45,7 +45,11 @@ def main(argv: list[str] | None = None, prompt=getpass.getpass) -> int:
         return 0
 
     settings = get_settings()
-    database = Database(settings.database_location)
+    try:
+        database = Database(settings.database_location)
+    except InvalidDatabaseUrlError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     database.initialize()
     store = UserStore(UserRepository(database))
     where = settings.database_label

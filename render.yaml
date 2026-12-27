@@ -1,0 +1,31 @@
+# Render Blueprint for the backend API (free plan). In Render: New -> Blueprint -> this repo.
+# Values marked sync: false are asked for when the Blueprint is created; they are secrets
+# or addresses and are never stored in this file.
+services:
+  - type: web
+    name: hybrid-rag-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DATABASE_URL          # Neon connection string (pooled), postgresql://...
+        sync: false
+      - key: CORS_ALLOW_ORIGINS    # the Cloudflare Pages address, e.g. https://hybrid-rag.pages.dev
+        sync: false
+      - key: AUTH_ENABLED
+        value: "true"
+      - key: AUTH_SECRET_KEY       # Render generates a random value once
+        generateValue: true
+      - key: GEMINI_THINKING_LEVEL
+        value: low
+      - key: MAX_UPLOAD_MB
+        value: "10"
+      - key: MAX_DOCUMENT_CHUNKS   # about 7 minutes of embedding on the free Gemini tier
+        value: "600"

@@ -5,6 +5,10 @@
 
 const state = { auth: null, health: null, documents: [] };
 const SESSION_KEY = "rag-session";
+// Where the API lives. config.js sets it when the UI is hosted apart from the backend
+// (e.g. UI on Cloudflare Pages, API on Render); empty means the same site as this page.
+const API_BASE = String(window.RAG_API_BASE || "").replace(/\/+$/, "");
+const maxUploadMb = () => state.health?.max_upload_mb ?? 4;
 
 // ---- helpers ------------------------------------------------------------------------------
 
@@ -38,7 +42,7 @@ async function api(path, options = {}) {
   if (options.json !== undefined) { headers["Content-Type"] = "application/json"; options.body = JSON.stringify(options.json); }
   let response;
   try {
-    response = await fetch(path, { method: options.method || "GET", headers, body: options.body });
+    response = await fetch(API_BASE + path, { method: options.method || "GET", headers, body: options.body });
   } catch (err) {
     throw new ApiError(0, "network_error", "Cannot reach the server. Check your connection.");
   }
@@ -49,7 +53,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const detail = data && typeof data.detail === "object" && !Array.isArray(data.detail) ? data.detail : null;
     let message = detail?.message || (Array.isArray(data?.detail) ? data.detail.map((d) => d.msg).join("; ") : null);
-    if (!message && response.status === 413) message = "The file is too large for the server (max 4 MB).";
+    if (!message && response.status === 413) message = `The file is too large for the server (max ${maxUploadMb()} MB).`;
     if (!message && response.status === 504) message = "The server took too long to respond. Try again.";
     if (response.status === 401 && state.health?.auth_enabled && !path.endsWith("/login")) { logout("Your session expired. Log in again."); }
     throw new ApiError(response.status, detail?.code || "http_error", message || `Request failed (HTTP ${response.status}).`, detail?.request_id);
@@ -66,7 +70,7 @@ function banner(message) { const node = $("banner"); node.textContent = message 
 
 function pdfUrl(documentId, page) {
   const token = state.auth?.file_token ? `?token=${encodeURIComponent(state.auth.file_token)}` : "";
-  return `/api/documents/${encodeURIComponent(documentId)}/file${token}${page ? `#page=${page}` : ""}`;
+  return `${API_BASE}/api/documents/${encodeURIComponent(documentId)}/file${token}${page ? `#page=${page}` : ""}`;
 }
 
 function pageText(chunk) {
@@ -161,10 +165,10 @@ $("upload-form").addEventListener("submit", async (event) => {
   const file = $("upload-file").files[0];
   const status = $("upload-status");
   if (!file) return;
-  if (file.size > 4 * 1024 * 1024) { fill(status, el("span", { class: "error" }, "The file is larger than 4 MB, the hosting limit for uploads.")); return; }
+  if (file.size > maxUploadMb() * 1024 * 1024) { fill(status, el("span", { class: "error" }, `The file is larger than ${maxUploadMb()} MB, the server's upload limit.`)); return; }
   const form = new FormData(); form.append("file", file);
   $("upload-submit").disabled = true;
-  fill(status, `Uploading and indexing ${file.name}… (extracting, chunking and embedding; up to a minute)`);
+  fill(status, `Uploading and indexing ${file.name}… (extracting, chunking and embedding: about a minute per 90 chunks on the free Gemini tier)`);
   try {
     const doc = await api("/api/documents/upload", { method: "POST", body: form });
     fill(status, el("span", { class: "badge ok" }, doc.status), ` ${doc.filename}: ${doc.page_count} pages, ${doc.chunk_count} chunks.`);
@@ -375,13 +379,20 @@ async function enterApp() {
 }
 
 async function start() {
+  // Free hosting (e.g. Render) puts an idle server to sleep; the first request wakes it,
+  // which can take about a minute. Say so instead of looking frozen.
+  const waking = setTimeout(() => banner("Waking up the server (free hosting sleeps when idle). This can take up to a minute…"), 3000);
   try {
     state.health = await api("/api/health");
   } catch (err) {
     banner(`The server is not working: ${err.message}`);
     return;
+  } finally {
+    clearTimeout(waking);
   }
+  banner("");
   const h = state.health;
+  $("upload-limit").textContent = `Max ${h.max_upload_mb} MB.`;
   $("health").textContent = ` · v${h.app_version} · ${h.llm_model} · ${h.embedding_model} · ${h.indexed_documents} document(s) indexed`;
   if (!h.llm_configured) banner("No Gemini API key is configured on the server: question answering, uploads and dense search are unavailable.");
   if (h.auth_enabled) {

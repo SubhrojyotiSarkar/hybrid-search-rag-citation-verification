@@ -18,6 +18,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from backend.api import auth as auth_routes
@@ -140,6 +141,20 @@ def create_app(
         response.headers["X-Request-ID"] = request_id
         return response
 
+    # Added last so it wraps everything: preflight requests are answered before login or
+    # initialization, and error responses still carry the CORS headers the browser needs.
+    # Logins use a bearer token, not cookies, so credentials are not allowed.
+    cors_origins = get_settings().cors_origins
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_methods=["GET", "POST", "PUT", "DELETE"],
+            allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+            expose_headers=["X-Request-ID"],
+            max_age=600,
+        )
+
     def health(request: Request) -> HealthResponse:
         """Liveness check that also reports the active configuration (never secrets)."""
         settings = get_settings()
@@ -159,6 +174,7 @@ def create_app(
             llm_provider=settings.llm_provider,
             llm_model=settings.llm_model,
             llm_configured=state.llm is not None,
+            max_upload_mb=settings.effective_max_upload_mb,
         )
 
     app.add_api_route("/health", health, methods=["GET"], response_model=HealthResponse)

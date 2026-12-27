@@ -1,6 +1,13 @@
+import pytest
 from sqlalchemy import func, select
 
-from backend.storage.database import Database, chunks, document_files, normalize_database_url
+from backend.storage.database import (
+    Database,
+    InvalidDatabaseUrlError,
+    chunks,
+    document_files,
+    normalize_database_url,
+)
 from backend.storage.repositories import DocumentRepository
 
 
@@ -37,3 +44,26 @@ def test_deleting_a_document_removes_its_file_and_chunks(tmp_path):
         assert conn.execute(select(func.count()).select_from(chunks)).scalar() == 0
         assert conn.execute(select(func.count()).select_from(document_files)).scalar() == 0
     assert repository.get_file("doc_1") is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://...paste from Vercel Storage...",
+        "postgresql://user:pw@/neondb",
+        "postgres://user:pw@ep-x..aws.neon.tech/neondb",
+        "postgresql://user:pw@" + "a" * 64 + ".neon.tech/neondb",
+    ],
+)
+def test_malformed_postgres_urls_get_a_clear_error_without_the_password(url):
+    with pytest.raises(InvalidDatabaseUrlError) as excinfo:
+        normalize_database_url(url)
+    assert "pw" not in str(excinfo.value)
+    assert "host name" in str(excinfo.value)
+
+
+def test_quotes_and_whitespace_around_a_pasted_url_are_removed():
+    url = '  "postgresql://user:pw@ep-cool-1234.us-east-2.aws.neon.tech/neondb?sslmode=require"  '
+    assert normalize_database_url(url) == (
+        "postgresql+psycopg://user:pw@ep-cool-1234.us-east-2.aws.neon.tech/neondb?sslmode=require"
+    )

@@ -111,7 +111,7 @@ def app_factory(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_API_KEY)
     # Always the temp SQLite database, even if the developer's shell points at Neon.
-    for name in ("DATABASE_URL", "POSTGRES_URL", "VERCEL"):
+    for name in ("DATABASE_URL", "POSTGRES_URL", "VERCEL", "CORS_ALLOW_ORIGINS", "MAX_DOCUMENT_CHUNKS"):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
 

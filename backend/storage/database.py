@@ -7,9 +7,11 @@ and human reviews. Serverless functions have no persistent disk, so nothing that
 survive a request lives anywhere else; in-memory indexes are caches rebuilt from here.
 """
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from sqlalchemy import (
     Column,
@@ -107,10 +109,33 @@ evaluation_reviews = Table(
 )
 
 
+class InvalidDatabaseUrlError(ValueError):
+    """The database URL is malformed. The message never contains the URL (it holds the password)."""
+
+
+_HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _check_postgres_host(url: str) -> None:
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        host = ""
+    if not host or not all(_HOST_LABEL.match(label) for label in host.split(".")):
+        raise InvalidDatabaseUrlError(
+            "DATABASE_URL is not a valid Postgres URL: its host name is missing or malformed. "
+            "Copy the full URL (it looks like postgresql://user:password@ep-xxxx.region.aws.neon.tech/neondb"
+            "?sslmode=require) from Vercel -> Storage -> your database -> .env.local, "
+            "and paste it inside quotes."
+        )
+
+
 def normalize_database_url(url: str) -> str:
     """Use the psycopg 3 driver for Postgres URLs as Neon/Vercel provide them."""
-    for prefix in ("postgres://", "postgresql://"):
+    url = url.strip().strip("\"'")
+    for prefix in ("postgres://", "postgresql://", "postgresql+psycopg://"):
         if url.startswith(prefix):
+            _check_postgres_host(url)
             return "postgresql+psycopg://" + url[len(prefix):]
     return url
 

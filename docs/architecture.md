@@ -7,9 +7,15 @@ This document explains how the system is put together and why. For setup, see th
 
 | Piece | Where it runs |
 |---|---|
-| Web UI (`public/`: HTML, JS, CSS, no build step) | Vercel CDN |
-| API (`app.py` → `backend.main:app`, FastAPI) | one Vercel Python function (Fluid compute, max 300 s per request) |
-| Database | Neon Postgres (Vercel Marketplace, free plan); SQLite locally and in tests |
+| Web UI (`public/`: HTML, JS, CSS, no compile step) | Cloudflare Pages; `config.js` (written at build time) holds the API address |
+| API (`backend.main:app`, FastAPI under uvicorn) | Render free web service ([render.yaml](../render.yaml)); sleeps after 15 min idle |
+| Database | Neon Postgres (free plan); SQLite locally and in tests |
+
+The UI and API are on different sites, so the API allows the UI's origin through CORS
+(`CORS_ALLOW_ORIGINS`, no cookies: logins use bearer tokens). The PDF viewer link carries
+a short-lived file token in the URL because a plain link cannot send a header. The same
+code also runs on Vercel as one project (`app.py`, `vercel.json`); the Vercel-only limits
+described below apply only there.
 | Embeddings, answers, verification | Gemini API (free tier) |
 
 Version 1 ran as a long-lived server with local models (MiniLM embeddings, a
@@ -183,11 +189,11 @@ password reset by email, single sign-on.
 - Every request gets an `X-Request-ID` (accepted from the caller if safe), included on
   every log line and in server-error bodies; one access log line per request with latency.
 - Unhandled exceptions become a JSON 500 with the request ID; stack traces stay in logs
-  (Vercel: *Project → Logs*).
+  (Render: *service → Logs*).
 - Without a Gemini key the app still serves documents and BM25 search; uploads, dense
   search and question answering report that the key is missing.
 - Secrets (`GEMINI_API_KEY`, `AUTH_SECRET_KEY`, `DATABASE_URL`) come from the environment
-  (`.env` locally, Vercel project settings when hosted) and are never logged or returned;
+  (`.env` locally, the Render service's environment when hosted) and are never logged or returned;
   the CLI tools print the database host only, never the connection string.
 
 ## Trade-offs and known limitations

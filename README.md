@@ -9,8 +9,9 @@ The goal is not "a chatbot over PDFs" but a measurable answer to: *does each cla
 identifiable supporting evidence?* Retrieval quality and citation reliability are both
 evaluated against human-reviewed data.
 
-It runs entirely on free tiers: **Vercel** (web UI + Python API), **Neon Postgres**
-(storage) and the **Gemini API** (embeddings, answers, verification).
+It runs entirely on free tiers: **Cloudflare Pages** (web UI), **Render** (FastAPI
+backend), **Neon Postgres** (storage) and the **Gemini API** (embeddings, answers,
+verification). It can also run on Vercel alone (see [Alternative: Vercel](#alternative-vercel)).
 
 ## What it does
 
@@ -22,7 +23,7 @@ It runs entirely on free tiers: **Vercel** (web UI + Python API), **Neon Postgre
 | Fusion | Reciprocal Rank Fusion of dense + BM25; falls back to BM25 alone if the embedding API fails |
 | Generation | Google Gemini (`gemini-3.8-flash`, free tier) with schema-constrained output: atomic claims, each with source labels |
 | Verification | A separate LLM call per answer judges every claim against only its own cited passages (supported / contradicted / insufficient evidence); its evidence quote must be found in the passage by code |
-| Recovery | One bounded retry with more evidence and the rejected claims as feedback, within the serverless time limit; unsupported claims removed (listed separately) or the system abstains |
+| Recovery | One bounded retry with more evidence and the rejected claims as feedback; unsupported claims removed (listed separately) or the system abstains |
 | Evaluation | Retrieval metrics (hit@k, recall@k, MRR), answer/citation metrics, human review in the web UI |
 | Access | Login with admin / read-only viewer roles, signed expiring tokens, brute-force lockout |
 
@@ -33,9 +34,9 @@ Distinct answer states are never collapsed into one green check:
 ## Architecture
 
 ```
-Browser ── static UI (public/, Vercel CDN)
+Browser ── static UI (public/, Cloudflare Pages)
    │
-   └── /api/* ──► FastAPI (one Vercel Python function, app.py)
+   └── /api/* (CORS) ──► FastAPI on Render (uvicorn)
                      │
 PDF ──► extract ──► chunk (+ table context) ──► Gemini embeddings ──► Postgres (Neon):
                                                                      PDFs, chunks, vectors,
@@ -50,8 +51,8 @@ question ──► dense (NumPy over cached vectors) ─┐
               retry once with feedback, or remove / abstain ──► answer + citations + statuses
 ```
 
-Serverless instances are created and discarded at will, so **all state lives in the
-database**; each instance keeps only a cache of the search indexes and reloads it when the
+Hosting instances are created, put to sleep and discarded at will, so **all state lives
+in the database**; each instance keeps only a cache of the search indexes and reloads it when the
 database changes. Details and design decisions: [docs/architecture.md](docs/architecture.md).
 
 ## Results
@@ -83,38 +84,69 @@ notepad .env   # set GEMINI_API_KEY (never put it in .env.example)
 Open http://127.0.0.1:8000 (the same web UI as the hosted version). API docs:
 http://127.0.0.1:8000/docs. Locally the data is stored in `data/rag.db` (SQLite).
 
-## Deploy to Vercel (free)
+## Deploy: Render (API) + Cloudflare Pages (UI), free
+
+The backend and the database must exist first, because the UI needs the backend's address
+and the backend needs the UI's address (to allow it through CORS).
 
 1. **Push the repository to GitHub** (`.env` and `data/` are gitignored and never uploaded).
-2. **Import it in Vercel**: sign in at https://vercel.com with GitHub → *Add New… → Project*
-   → pick the repository → keep the defaults (Vercel detects FastAPI from `app.py`) → *Deploy*.
-   The first deployment works but has no database or key yet.
-3. **Add the database**: in the project, *Storage → Create Database → Neon (Postgres)* →
-   free plan → connect it to the project. This sets `DATABASE_URL` for you.
-4. **Add environment variables** (*Settings → Environment Variables*):
-
-   | Name | Value |
-   |---|---|
-   | `GEMINI_API_KEY` | your key from Google AI Studio |
-   | `AUTH_ENABLED` | `true` |
-   | `AUTH_SECRET_KEY` | output of `.\.venv\Scripts\python.exe -m backend.auth_admin generate-secret` |
-   | `GEMINI_THINKING_LEVEL` | `low` (recommended: faster answers, fits the 300 s limit) |
-
-5. **Create the admin account in the Neon database**, from your PC. Copy the connection
-   string from *Storage → your database → .env.local tab* (the `DATABASE_URL` line) and run:
+2. **Create the database**: sign in at https://neon.tech → *New project* (free plan) →
+   *Connect* → copy the **pooled** connection string (`postgresql://...-pooler...`).
+   Never commit it; it contains the password.
+3. **Create the admin account in Neon**, from your PC (the app creates its tables on first use):
 
    ```powershell
-   $env:DATABASE_URL = "postgresql://...paste..."
+   $env:DATABASE_URL = "postgresql://...paste the whole string once..."
    .\.venv\Scripts\python.exe -m backend.auth_admin add-user yourname --role admin
    .\.venv\Scripts\python.exe -m backend.auth_admin add-user guest --role viewer   # optional, for visitors
    Remove-Item Env:DATABASE_URL
    ```
 
-6. **Redeploy** (*Deployments → ⋯ → Redeploy*) so the new variables take effect, open the
-   `*.vercel.app` link, log in as admin and upload a PDF (max 4 MB).
+4. **Deploy the backend on Render**: sign in at https://render.com with GitHub →
+   *New → Blueprint* → pick the repository. Render reads [render.yaml](render.yaml) and asks
+   for the secret values:
 
-Without login (`AUTH_ENABLED` unset) anyone with the link has full admin access, including
-uploads and deletes, and spends your Gemini quota.
+   | Name | Value |
+   |---|---|
+   | `GEMINI_API_KEY` | your key from Google AI Studio |
+   | `DATABASE_URL` | the Neon string from step 2 |
+   | `CORS_ALLOW_ORIGINS` | leave empty for now (set in step 6) |
+
+   `AUTH_SECRET_KEY` is generated by Render; `AUTH_ENABLED=true`, uploads up to 10 MB and
+   600 chunks are preset. When the deploy finishes, open
+   `https://<your-service>.onrender.com/health`: it should show `"status":"ok"` and
+   `"database":"postgres"`.
+5. **Deploy the UI on Cloudflare Pages**: https://dash.cloudflare.com → *Workers & Pages →
+   Create → Pages → Connect to Git* → pick the repository, then:
+
+   | Setting | Value |
+   |---|---|
+   | Framework preset | None |
+   | Build command | `python3 scripts/write_frontend_config.py` |
+   | Build output directory | `public` |
+   | Environment variable `RAG_API_BASE` | `https://<your-service>.onrender.com` (no trailing `/api`) |
+   | Environment variable `SKIP_DEPENDENCY_INSTALL` | `1` (the UI needs no Python packages) |
+
+   The build only writes `public/config.js` with the backend address.
+6. **Allow the UI to call the backend**: in Render, *your service → Environment* → set
+   `CORS_ALLOW_ORIGINS` to the Pages address, e.g. `https://hybrid-rag.pages.dev` (no
+   trailing slash; several addresses separated by commas) → *Save* (Render redeploys).
+7. Open the `*.pages.dev` link, log in as admin and upload a PDF.
+
+On the free plan Render puts the backend to sleep after 15 minutes without requests; the
+next visit wakes it in about a minute (the UI says so). Without login (`AUTH_ENABLED`
+unset) anyone with the link has full admin access, including uploads and deletes, and
+spends your Gemini quota.
+
+### Alternative: Vercel
+
+The same repository also deploys to Vercel as one project (UI and API on one site, no
+CORS): *Add New → Project* → pick the repository → *Deploy*; *Storage → Create Database →
+Neon* (sets `DATABASE_URL`); add `GEMINI_API_KEY`, `AUTH_ENABLED=true`, `AUTH_SECRET_KEY`
+(from `.\.venv\Scripts\python.exe -m backend.auth_admin generate-secret`) and
+`GEMINI_THINKING_LEVEL=low`; create the admin as in step 3; redeploy. Vercel limits each
+request to 300 s and 4.5 MB, so there the app caps uploads at 4 MB and 250 chunks and
+skips verification or recovery when an answer would not finish in time.
 
 ## Using it
 
@@ -131,6 +163,8 @@ uploads and deletes, and spends your Gemini quota.
 | `RETRIEVAL_MODE` | `hybrid` | or `dense`, `bm25` |
 | `VERIFICATION_ENABLED` | `true` | 1 extra LLM call per answer |
 | `MAX_RECOVERY_ATTEMPTS` | `1` | each attempt adds 2 calls; on Vercel skipped if it would not finish in time |
+| `MAX_UPLOAD_MB` / `MAX_DOCUMENT_CHUNKS` | `4` / no limit | Render blueprint: `10` / `600` |
+| `CORS_ALLOW_ORIGINS` | empty | the UI's address when it is hosted on another site |
 | `UNSUPPORTED_CLAIM_POLICY` | `remove` | or `flag` (keep and mark) |
 | `GEMINI_MODEL` | `gemini-3.8-flash` | has a free tier; check the pricing page before changing |
 
@@ -140,8 +174,9 @@ All settings are documented in [.env.example](.env.example).
 requests per minute when tested, and a verified answer uses 2-4 requests, so expect 1-2
 questions per minute, **shared by everyone using your deployment**. Embeddings allow 100
 texts per minute (each chunk counts as one), so a 19-page paper (111 chunks) takes about a
-minute to index, and the hosted version refuses documents over 250 chunks. One question
-took over 4 minutes in testing while Gemini was slow; Vercel stops a request after 300 s.
+minute to index (600 chunks: about 7 minutes, the Render limit). One question took over 4
+minutes in testing while Gemini was slow; Render lets it finish, Vercel stops a request
+after 300 s.
 Google states that free-tier usage may be used to improve its products: do not upload
 confidential documents.
 
@@ -192,7 +227,7 @@ or no admin, every request fails with an error instead of serving an unprotected
 
 Like the evaluation scripts, these act on `DATABASE_URL` (local SQLite if unset). Every
 API response carries an `X-Request-ID` header; server errors show it in the UI and every
-log line includes it (on Vercel: *Project → Logs*).
+log line includes it (on Render: *your service → Logs*).
 
 ## Tests
 
@@ -207,9 +242,11 @@ path is checked by hand after deploying.
 ## Project structure
 
 ```
-app.py            Vercel entrypoint (imports the FastAPI app)
-vercel.json       function settings (300 s limit, files excluded from the bundle)
-public/           web UI: index.html, app.js, styles.css (no build step)
+render.yaml       Render Blueprint for the backend (free web service)
+public/           web UI: index.html, app.js, styles.css, config.js (API address)
+scripts/          write_frontend_config.py (Cloudflare Pages build step)
+app.py            Vercel entrypoint (alternative hosting)
+vercel.json       Vercel function settings (alternative hosting)
 backend/
   api/            FastAPI routers: auth, documents, retrieval, chat, evaluation
   ingestion/      PDF extraction, chunking (incl. table context), ingestion pipeline
@@ -229,8 +266,8 @@ tests/            pytest suite
 - Text-based PDFs only (no OCR); table structure is recovered heuristically from text.
 - Verification is an LLM judgment: probabilistic, checked against human reviews but not
   guaranteed. "Supported" means *supported by the cited passage*, not true in the world.
-- Hosted limits: uploads up to 4 MB and 250 chunks; requests end after 300 s; the free
-  Gemini quota is shared by all visitors; a cold start adds a few seconds to the first request.
+- Hosted limits: on Render's free plan uploads up to 10 MB and 600 chunks, and the backend
+  sleeps when idle (about a minute to wake); the free Gemini quota is shared by all visitors.
 - Search is exact (every chunk is scored), which is fast for thousands of chunks but would
   need a vector index (e.g. pgvector) for much larger collections.
 - One shared document collection: login separates admins from read-only viewers, but all
