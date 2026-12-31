@@ -60,6 +60,7 @@
         <label class="field"><span>Password</span><input id="login-password" type="password" autocomplete="current-password" required></label>
         <p id="login-error" class="form-error" role="alert"></p>
         <button type="submit" id="login-submit" class="btn primary block">Sign in</button>
+        <button type="button" id="login-back" class="btn ghost block hidden">Back to the demo</button>
       </form>
     </div>
   </section>
@@ -90,11 +91,19 @@
           <h1>Ask your documents</h1>
           <p class="muted">Answers use only the uploaded PDFs. Every claim is cited and checked against its source passage.</p>
         </div>
+        <div id="visitor-intro" class="intro hidden">
+          <strong>Welcome to the live demo.</strong>
+          Ask anything about the documents below. The system retrieves passages with hybrid search
+          (semantic + BM25), writes an answer with a citation for every claim, then a separate verifier
+          checks each claim against its cited passage and removes what isn't supported. Try a question the
+          documents <em>don't</em> answer to see it abstain. Answers can take a minute on the free tier.
+        </div>
         <form id="ask-form" class="composer">
           <textarea id="ask-question" rows="3" maxlength="2000" required
                     placeholder="Ask a question about your documents…"></textarea>
           <div class="composer-bar">
             <span class="muted tiny kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> to ask</span>
+            <span id="ask-quota" class="muted tiny hidden"></span>
             <button type="submit" id="ask-submit" class="btn primary">Ask</button>
           </div>
         </form>

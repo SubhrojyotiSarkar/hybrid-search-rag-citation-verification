@@ -270,7 +270,8 @@ def test_login_endpoint_reports_disabled_login(client):
 
 
 def test_with_login_disabled_everything_acts_as_local_admin(client):
-    assert client.get("/api/auth/me").json() == {"username": "local", "role": "admin", "auth_enabled": False}
+    assert client.get("/api/auth/me").json() == {"username": "local", "role": "admin", "auth_enabled": False,
+                                                 "anonymous": False}
 
 
 # ---- admin CLI ----------------------------------------------------------------------------------

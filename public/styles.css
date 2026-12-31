@@ -346,3 +346,11 @@ td.num { font-variant-numeric: tabular-nums; }
   .hit-summary { grid-template-columns: 26px 1fr; }
   .hit-side { grid-column: 2; }
 }
+
+/* ---- public demo (visitors without an account) ---- */
+.intro { background: var(--accent-soft); color: var(--accent-text); border-radius: 12px; padding: 14px 16px;
+  font-size: 0.9rem; line-height: 1.55; margin-bottom: 16px; }
+.intro strong { display: block; margin-bottom: 2px; }
+.session .link-btn.admin-signin { margin-left: auto; font-size: 0.8rem; white-space: nowrap; }
+#ask-quota { white-space: nowrap; }
+#ask-quota.empty-quota { color: var(--bad, #b91c1c); }

@@ -66,6 +66,10 @@ def create_app(
         if not auth.enabled:
             logger.warning("Login is DISABLED (AUTH_ENABLED=false): anyone who can reach this server has "
                            "full access. Enable it before exposing the app.")
+        elif settings.public_access:
+            logger.info("Public access is ON: visitors can read, search and ask without signing in "
+                        "(%d questions per visitor and %d in total per day).",
+                        settings.public_questions_per_visitor, settings.public_questions_per_day)
 
         active_embedder = embedder
         if active_embedder is None and settings.llm_configured:
@@ -133,7 +137,7 @@ def create_app(
             response = JSONResponse(status_code=500, content={"detail": {
                 "code": "internal_error", "message": "An unexpected error occurred.", "request_id": request_id}})
         duration_ms = (time.perf_counter() - started) * 1000
-        log = access_logger.debug if request.url.path == "/health" else access_logger.info
+        log = access_logger.debug if request.url.path in ("/health", "/ping") else access_logger.info
         principal = getattr(request.state, "principal", None)
         user = f" user={principal.username}" if principal else ""
         log("%s %s -> %d (%.0f ms)%s", request.method, request.url.path, response.status_code, duration_ms, user)
@@ -169,6 +173,7 @@ def create_app(
             embeddings_configured=embeddings,
             retrieval_mode=settings.retrieval_mode,
             auth_enabled=state.auth.enabled,
+            public_access=state.auth.enabled and settings.public_access,
             indexed_documents=len(indexed),
             indexed_chunks=sum(d.chunk_count for d in indexed),
             llm_provider=settings.llm_provider,
@@ -179,6 +184,13 @@ def create_app(
 
     app.add_api_route("/health", health, methods=["GET"], response_model=HealthResponse)
     app.add_api_route("/api/health", health, methods=["GET"], response_model=HealthResponse)
+
+    def ping() -> dict:
+        """Keep-alive for uptime monitors: answers without touching the database, so pinging
+        it keeps the web server awake without also keeping the (metered) database awake."""
+        return {"status": "ok"}
+
+    app.add_api_route("/ping", ping, methods=["GET", "HEAD"], include_in_schema=False)
 
     if os.environ.get("VERCEL"):
         # Vercel's CDN serves public/ (e.g. /index.html); this only catches "/" if it

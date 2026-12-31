@@ -86,6 +86,9 @@ http://127.0.0.1:8000/docs. Locally the data is stored in `data/rag.db` (SQLite)
 
 ## Deploy: Render (API) + Cloudflare Pages (UI), free
 
+The Render service also serves the web UI, so **the Render link alone is a working site**:
+steps 5 and 6 (Cloudflare Pages) are optional.
+
 The backend and the database must exist first, because the UI needs the backend's address
 and the backend needs the UI's address (to allow it through CORS).
 
@@ -134,7 +137,10 @@ and the backend needs the UI's address (to allow it through CORS).
 7. Open the `*.pages.dev` link, log in as admin and upload a PDF.
 
 On the free plan Render puts the backend to sleep after 15 minutes without requests; the
-next visit wakes it in about a minute (the UI says so). Without login (`AUTH_ENABLED`
+next visit wakes it in about a minute (the UI says so). To keep it awake, point a free
+uptime monitor (e.g. UptimeRobot or cron-job.org) at `https://<your-service>.onrender.com/ping`
+every 10 minutes. `/ping` does not query the database, so it does not keep Neon awake too.
+This is a common workaround, not a Render feature; a paid Render plan never sleeps. Without login (`AUTH_ENABLED`
 unset) anyone with the link has full admin access, including uploads and deletes, and
 spends your Gemini quota.
 
@@ -217,6 +223,26 @@ HMAC-signed tokens that expire after 8 hours; five wrong passwords lock an accou
 minutes (tracked in the database, so it holds across serverless instances). Roles are
 enforced by the backend, not just hidden in the UI. With login enabled but no secret key
 or no admin, every request fails with an error instead of serving an unprotected app.
+
+### Public demo (no account needed)
+
+With `PUBLIC_ACCESS=true` (preset in [render.yaml](render.yaml)) visitors land straight in
+the app as a read-only **visitor**: they can ask, search, browse documents and view
+evaluation results. Uploads, deletions and reviews still need an admin login ("Admin sign
+in" in the sidebar).
+
+Visitors spend your Gemini quota, so their use is capped per day (UTC):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PUBLIC_QUESTIONS_PER_VISITOR` | 10 | questions per visitor (by IP address) |
+| `PUBLIC_QUESTIONS_PER_DAY` | 100 | questions by all visitors together |
+| `PUBLIC_SEARCHES_PER_VISITOR` | 50 | Retrieval-inspector searches per visitor |
+| `PUBLIC_SEARCHES_PER_DAY` | 500 | searches by all visitors together |
+
+Signed-in users are not limited. IP addresses are stored only as keyed hashes. The visitor
+IP comes from the `X-Forwarded-For` header, which a client can add to, so the per-visitor
+limit can be dodged; the site-wide limit is the one that bounds cost.
 
 ## Maintenance
 

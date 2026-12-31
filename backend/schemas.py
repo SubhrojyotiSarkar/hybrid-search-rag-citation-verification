@@ -27,6 +27,7 @@ class HealthResponse(BaseModel):
     embeddings_configured: bool
     retrieval_mode: str
     auth_enabled: bool = False  # the frontend shows a login form when True
+    public_access: bool = False  # visitors may use the site without signing in
     indexed_documents: int
     indexed_chunks: int
     llm_provider: str

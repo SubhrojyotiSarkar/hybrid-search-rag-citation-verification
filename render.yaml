@@ -8,7 +8,7 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /health
+    healthCheckPath: /ping        # no database query, so health checks don't keep Neon awake
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
@@ -23,6 +23,10 @@ services:
         value: "true"
       - key: AUTH_SECRET_KEY       # Render generates a random value once
         generateValue: true
+      - key: PUBLIC_ACCESS         # visitors can use the demo without an account (daily limits apply)
+        value: "true"
+      - key: GEMINI_MODEL          # gemini-3.8-flash was timing out on Google's side (Dec 2026)
+        value: gemini-3.5-flash
       - key: GEMINI_THINKING_LEVEL
         value: low
       - key: MAX_UPLOAD_MB

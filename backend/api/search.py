@@ -7,10 +7,18 @@ and hybrid retrieval.
 import time
 from collections.abc import Callable
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from backend.api.chat import LLM_ERROR_STATUS
-from backend.api.dependencies import api_error, get_repository, get_retriever_factory, validate_document_ids
+from backend.api.dependencies import (
+    api_error,
+    charge_public_use,
+    get_principal,
+    get_repository,
+    get_retriever_factory,
+    validate_document_ids,
+)
+from backend.auth import Principal
 from backend.config import get_settings
 from backend.generation.llm_client import LLMError
 from backend.retrieval.hybrid_search import Retriever, RetrievalUnavailableError
@@ -23,10 +31,13 @@ router = APIRouter(prefix="/api/retrieval", tags=["retrieval"])
 @router.post("/search", response_model=SearchResponse)
 def search(
     request: SearchRequest,
+    http: Request,
+    principal: Principal = Depends(get_principal),
     retriever_factory: Callable[[str], Retriever] = Depends(get_retriever_factory),
     repository: DocumentRepository = Depends(get_repository),
 ) -> SearchResponse:
     validate_document_ids(request.document_ids, repository)
+    charge_public_use("search", http, principal)
     settings = get_settings()
     top_k = request.top_k or settings.retrieval_top_k
     started = time.perf_counter()

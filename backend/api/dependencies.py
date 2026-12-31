@@ -15,9 +15,10 @@ from backend.generation.factory import build_answer_generator
 from backend.generation.llm_client import LLMClient
 from backend.ingestion.pipeline import IngestionPipeline
 from backend.logging_config import request_id_var
+from backend.public_access import PUBLIC_VISITOR, PublicLimitReached, PublicQuota
 from backend.retrieval.hybrid_search import RetrievalServices, Retriever, build_retriever
 from backend.schemas import DocumentStatus
-from backend.storage.repositories import DocumentRepository
+from backend.storage.repositories import DocumentRepository, PublicUsageRepository
 
 
 def api_error(status_code: int, code: str, message: str, document_id: str | None = None) -> HTTPException:
@@ -52,13 +53,23 @@ def _resolve(request: Request, token: str, scope: str) -> Principal:
     return principal
 
 
+def _public_visitor(request: Request) -> Principal:
+    """No credentials: a read-only visitor if the public demo is on, else 401."""
+    if not get_settings().public_access:
+        raise _not_authenticated()
+    request.state.principal = PUBLIC_VISITOR
+    return PUBLIC_VISITOR
+
+
 def get_principal(request: Request) -> Principal:
-    """The logged-in user (any role). Requires `Authorization: Bearer <access token>`."""
+    """The logged-in user (any role). Requires `Authorization: Bearer <access token>`, except
+    with PUBLIC_ACCESS=true, where a request without one acts as a read-only visitor. A token
+    that is sent but invalid is still refused, so an expired admin session is noticed."""
     if not request.app.state.auth.enabled:
         return LOCAL_ADMIN
     header = request.headers.get("Authorization", "")
     if not header.lower().startswith("bearer "):
-        raise _not_authenticated()
+        return _public_visitor(request)
     return _resolve(request, header[7:].strip(), "api")
 
 
@@ -76,7 +87,27 @@ def get_file_principal(request: Request) -> Principal:
     header = request.headers.get("Authorization", "")
     if header.lower().startswith("bearer "):
         return _resolve(request, header[7:].strip(), "api")
-    return _resolve(request, request.query_params.get("token", ""), "file")
+    token = request.query_params.get("token", "")
+    if not token:
+        return _public_visitor(request)
+    return _resolve(request, token, "file")
+
+
+def get_public_quota(request: Request) -> PublicQuota:
+    settings = get_settings()
+    secret = settings.auth_secret_key.get_secret_value() if settings.auth_secret_key else ""
+    return PublicQuota(PublicUsageRepository(request.app.state.db), settings, secret)
+
+
+def charge_public_use(kind: str, request: Request, principal: Principal) -> None:
+    """Count a visitor's question or search against the daily limits (429 when used up).
+    Signed-in users are not limited."""
+    if not principal.anonymous:
+        return
+    try:
+        get_public_quota(request).consume(kind, request)
+    except PublicLimitReached as exc:
+        raise api_error(429, exc.code, exc.message) from exc
 
 
 def get_repository(request: Request) -> DocumentRepository:

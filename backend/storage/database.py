@@ -91,6 +91,18 @@ login_failures = Table(
     Index("idx_login_failures_username", "username"),
 )
 
+# Questions and searches by public visitors, for the daily limits. `visitor` is a keyed
+# hash of the IP address: raw addresses are never stored.
+public_usage = Table(
+    "public_usage", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("kind", String(16), nullable=False),  # "ask" or "search"
+    Column("visitor", String(64), nullable=False),
+    Column("day", String(10), nullable=False),  # UTC date, YYYY-MM-DD
+    Column("used_at", Float, nullable=False),
+    Index("idx_public_usage_day_kind", "day", "kind"),
+)
+
 evaluation_runs = Table(
     "evaluation_runs", metadata,
     Column("run_id", String(64), primary_key=True),

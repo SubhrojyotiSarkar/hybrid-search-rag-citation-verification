@@ -2,9 +2,19 @@
 
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel
 
-from backend.api.dependencies import api_error, get_answer_generator, get_repository, validate_document_ids
+from backend.api.dependencies import (
+    api_error,
+    charge_public_use,
+    get_answer_generator,
+    get_principal,
+    get_public_quota,
+    get_repository,
+    validate_document_ids,
+)
+from backend.auth import Principal
 from backend.generation.answer_generator import AnswerGenerator
 from backend.generation.llm_client import LLMError
 from backend.schemas import AskRequest, AskResponse
@@ -25,13 +35,35 @@ LLM_ERROR_STATUS = {
 }
 
 
+class PublicUsage(BaseModel):
+    limited: bool  # false for signed-in users
+    questions_remaining: int | None = None
+    questions_limit: int | None = None
+    searches_remaining: int | None = None
+    searches_limit: int | None = None
+
+
+@router.get("/usage", response_model=PublicUsage)
+def usage(http: Request, principal: Principal = Depends(get_principal)) -> PublicUsage:
+    """How many free questions and searches this visitor has left today."""
+    if not principal.anonymous:
+        return PublicUsage(limited=False)
+    quota = get_public_quota(http)
+    asks, searches = quota.usage("ask", http), quota.usage("search", http)
+    return PublicUsage(limited=True, questions_remaining=asks.remaining, questions_limit=asks.limit,
+                       searches_remaining=searches.remaining, searches_limit=searches.limit)
+
+
 @router.post("/ask", response_model=AskResponse)
 def ask(
     request: AskRequest,
+    http: Request,
+    principal: Principal = Depends(get_principal),
     generator: AnswerGenerator = Depends(get_answer_generator),
     repository: DocumentRepository = Depends(get_repository),
 ) -> AskResponse:
     validate_document_ids(request.document_ids, repository)
+    charge_public_use("ask", http, principal)
     try:
         return generator.answer(request.question, request.document_ids)
     except LLMError as exc:

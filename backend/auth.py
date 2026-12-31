@@ -34,6 +34,7 @@ _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
 class Principal:
     username: str
     role: str
+    anonymous: bool = False  # a public visitor without an account (PUBLIC_ACCESS=true)
 
     @property
     def is_admin(self) -> bool:

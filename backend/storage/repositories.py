@@ -17,6 +17,7 @@ from backend.storage.database import (
     evaluation_reviews,
     evaluation_runs,
     login_failures,
+    public_usage,
     users,
 )
 
@@ -238,6 +239,23 @@ class LoginFailureRepository:
     def clear(self, username: str) -> None:
         with self.db.connect() as conn:
             conn.execute(delete(login_failures).where(login_failures.c.username == username))
+
+
+class PublicUsageRepository:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def record(self, kind: str, visitor: str, day: str, at: float) -> None:
+        with self.db.connect() as conn:
+            conn.execute(delete(public_usage).where(public_usage.c.day < day))  # housekeeping: past days
+            conn.execute(insert(public_usage).values(kind=kind, visitor=visitor, day=day, used_at=at))
+
+    def count(self, kind: str, day: str, visitor: str | None = None) -> int:
+        query = select(func.count()).select_from(public_usage).where(public_usage.c.kind == kind, public_usage.c.day == day)
+        if visitor is not None:
+            query = query.where(public_usage.c.visitor == visitor)
+        with self.db.connect() as conn:
+            return conn.execute(query).scalar_one()
 
 
 class EvaluationRepository:

@@ -32,6 +32,7 @@ class Me(BaseModel):
     username: str
     role: str
     auth_enabled: bool
+    anonymous: bool = False  # a public visitor without an account
 
 
 @router.post("/login", response_model=LoginResponse)
@@ -64,4 +65,5 @@ def login(body: LoginRequest, request: Request) -> LoginResponse:
 
 @router.get("/me", response_model=Me)
 def me(request: Request, principal: Principal = Depends(get_principal)) -> Me:
-    return Me(username=principal.username, role=principal.role, auth_enabled=request.app.state.auth.enabled)
+    return Me(username=principal.username, role=principal.role, auth_enabled=request.app.state.auth.enabled,
+              anonymous=principal.anonymous)

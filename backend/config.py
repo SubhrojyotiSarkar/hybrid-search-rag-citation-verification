@@ -104,6 +104,16 @@ class Settings(BaseSettings):
     auth_secret_key: SecretStr | None = None
     auth_token_ttl_minutes: int = Field(default=480, gt=0, le=10080)
 
+    # Public demo: with login enabled, visitors without an account can read, search and ask
+    # (as a read-only "visitor"); uploads, deletions and reviews still need an admin login.
+    # Visitors share your Gemini quota, so their questions and searches are capped per day
+    # (UTC) per visitor (by IP address) and for the whole site.
+    public_access: bool = False
+    public_questions_per_visitor: int = Field(default=10, ge=0)
+    public_questions_per_day: int = Field(default=100, ge=0)
+    public_searches_per_visitor: int = Field(default=50, ge=0)
+    public_searches_per_day: int = Field(default=500, ge=0)
+
     # Evaluation dataset location (the file ships with the code).
     evaluation_dir: Path = Path("evaluation")
     # Pace answer-evaluation runs to the provider's per-minute request quota.

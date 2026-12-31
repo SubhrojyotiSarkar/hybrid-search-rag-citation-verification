@@ -39,6 +39,9 @@ const $ = (id) => document.getElementById(id);
 const show = (node, visible = true) => node.classList.toggle("hidden", !visible);
 const fill = (node, ...children) => { node.replaceChildren(...children.flat().filter((c) => c !== null && c !== undefined && c !== false)); };
 const isAdmin = () => !state.health?.auth_enabled || state.auth?.role === "admin";
+// Public demo: visitors use the site without an account (read-only, with daily limits).
+const isPublic = () => Boolean(state.health?.public_access);
+const isVisitor = () => isPublic() && !state.auth;
 const fmtPct = (x) => (x === null || x === undefined ? "–" : `${(x * 100).toFixed(1)}%`);
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const pill = (text, kind = "") => el("span", { class: `pill ${kind}` }, text);
@@ -140,19 +143,37 @@ function loadSession() {
   } catch { /* ignore */ }
 }
 
+function showLogin(message) {
+  show($("app"), false); show($("boot"), false); show($("login"), true);
+  show($("login-back"), isPublic());
+  $("login-error").textContent = message || "";
+  $("login-username").focus();
+}
+
 function logout(message) {
   state.auth = null;
   try { sessionStorage.removeItem(SESSION_KEY); } catch { /* ignore */ }
-  show($("app"), false); show($("boot"), false); show($("login"), true);
-  $("login-error").textContent = message || "";
   renderSession();
-  $("login-username").focus();
+  if (isPublic()) {
+    // Back to the public demo as a visitor rather than to a login wall.
+    enterApp();
+    if (message) toast(message);
+    return;
+  }
+  showLogin(message);
 }
 
 function renderSession() {
   const node = $("session");
   if (!state.health?.auth_enabled) {
     fill(node, el("div", { class: "avatar" }, "L"), el("div", { class: "session-who" }, el("strong", {}, "Local mode"), el("span", { class: "tiny muted" }, "login disabled")));
+    return;
+  }
+  if (!state.auth && isPublic()) {
+    fill(node,
+      el("div", { class: "avatar" }, "V"),
+      el("div", { class: "session-who" }, el("strong", {}, "Visitor"), el("span", { class: "tiny muted" }, "public demo")),
+      el("button", { class: "link-btn admin-signin", onclick: () => showLogin() }, "Admin sign in"));
     return;
   }
   if (!state.auth) { fill(node); return; }
@@ -176,6 +197,7 @@ $("login-form").addEventListener("submit", async (event) => {
   } catch (err) { $("login-error").textContent = err.message; }
   spinnerButton(button, false);
 });
+$("login-back").addEventListener("click", () => { $("login-password").value = ""; enterApp(); });
 
 // ---- tabs ---------------------------------------------------------------------------------
 
@@ -419,11 +441,25 @@ async function ask() {
     const answer = await api("/api/chat/ask", { method: "POST", json: { question, document_ids: state.scope.size ? [...state.scope] : null } });
     fill(result, renderAnswer(question, answer));
   } catch (err) {
-    const hint = err.status === 429 ? "The free Gemini quota is shared by everyone using this site. Wait a minute and try again." : null;
+    const demoLimit = err.code?.startsWith("public_limit");
+    const hint = err.status === 429 && !demoLimit ? "The free Gemini quota is shared by everyone using this site. Wait a minute and try again." : null;
     fill(result, errorCard(err, hint));
   }
   clearInterval(timer);
   spinnerButton(button, false);
+  refreshQuota();
+}
+
+async function refreshQuota() {
+  const node = $("ask-quota");
+  if (!isVisitor()) { show(node, false); return; }
+  try {
+    const u = await api("/api/chat/usage");
+    if (!u.limited) { show(node, false); return; }
+    node.textContent = u.questions_remaining ? `${u.questions_remaining} of ${u.questions_limit} free questions left today` : "No free questions left today";
+    node.classList.toggle("empty-quota", !u.questions_remaining);
+    show(node, true);
+  } catch { show(node, false); }
 }
 
 $("ask-form").addEventListener("submit", (event) => { event.preventDefault(); ask(); });
@@ -556,6 +592,9 @@ function reviewRow(run, row, metricsBox) {
 async function enterApp() {
   show($("boot"), false); show($("login"), false); show($("app"), true);
   renderSession();
+  show($("visitor-intro"), isVisitor());
+  openTab("ask");  // re-renders role-dependent controls after signing in or out
+  refreshQuota();
   try { await refreshDocumentList(); } catch { /* shown in the Documents tab */ }
   $("ask-question").focus();
 }
@@ -588,7 +627,7 @@ async function start() {
   if (!h.llm_configured) banner("No Gemini API key is configured on the server: question answering, uploads and dense search are unavailable.");
   if (h.auth_enabled) {
     loadSession();
-    if (!state.auth) { logout(); return; }
+    if (!state.auth && !h.public_access) { showLogin(); return; }
   }
   enterApp();
 }
